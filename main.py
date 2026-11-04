@@ -4156,8 +4156,9 @@ def _slim_multisim(obj):
             new_results.append({"alpha_id": r.get("alpha_id"), "location": r.get("location"), **slim})
         else:
             new_results.append(r)
-    out = {k: payload.get(k) for k in ("success", "message", "total_requested", "total_created",
-                                       "multisimulation_id") if k in payload}
+    out = {k: payload.get(k) for k in ("success", "message", "status", "total_requested", "total_created",
+                                       "total_children", "completed_count", "processing_count",
+                                       "expected_children", "multisimulation_id") if k in payload}
     out["alpha_results"] = new_results
     return _rewrap(out, w)
 
@@ -5514,8 +5515,16 @@ async def create_multi_simulation(
         if not location:
             return {"error": "No location header in multisimulation response"}
         
-        # Wait for children to appear and get results
-        return _slim_multisim(await _wait_for_multisimulation_completion(location, len(alpha_expressions)))
+        # Submit only - return location immediately for async polling.
+        # BRAIN multisimulations take 8+ minutes which exceeds MCP bridge timeouts,
+        # so we return the location right away and poll via get_multisimulation_results.
+        return {
+            'success': True,
+            'message': 'Multisimulation submitted successfully. Poll with get_multisimulation_results until all children complete.',
+            'multisimulation_id': location.split('/')[-1],
+            'multisimulation_location': location,
+            'expected_children': len(alpha_expressions)
+        }
         
     except Exception as e:
         return {"error": f"Error creating multisimulation: {str(e)}"}
@@ -5637,6 +5646,71 @@ async def _wait_for_multisimulation_completion(location: str, expected_children:
     except Exception as e:
         return {"error": f"Error waiting for multisimulation completion: {str(e)}"}
 
+@mcp.tool()
+async def get_multisimulation_results(location: str) -> Dict[str, Any]:
+    """
+    Poll a previously-submitted multisimulation ONCE and return current status.
+
+    Call this repeatedly (e.g. every 30-60 seconds) until status == 'completed'.
+    Each call is non-blocking and returns within seconds, so it will NOT hit MCP bridge timeouts.
+
+    Args:
+        location: The multisimulation location URL returned by create_multi_simulation
+                  (use the 'multisimulation_location' field or '/simulations/{id}').
+
+    Returns:
+        dict with status ('processing' | 'completed'), completed_count, processing_count,
+        total_children, and alpha_results for completed children.
+    """
+    try:
+        await brain_client.ensure_authenticated()
+        children = []
+        multisim_response = await brain_client._request('GET', location)
+        if multisim_response.status_code == 200:
+            children = multisim_response.json().get('children', [])
+
+        alpha_results = []
+        processing = 0
+        for child_id in children:
+            child_url = child_id if child_id.startswith('http') else f"{brain_client.base_url}/simulations/{child_id}"
+            try:
+                alpha_progress = await brain_client._request('GET', child_url)
+                if alpha_progress.status_code == 200:
+                    alpha_data = alpha_progress.json()
+                    retry_after = alpha_progress.headers.get("Retry-After", 0)
+                    if retry_after == 0:
+                        alpha_id = alpha_data.get("alpha")
+                        if alpha_id:
+                            alpha_details = await brain_client._request('GET', f"{brain_client.base_url}/alphas/{alpha_id}")
+                            if alpha_details.status_code == 200:
+                                alpha_results.append({'alpha_id': alpha_id, 'location': child_url, 'details': alpha_details.json()})
+                            else:
+                                alpha_results.append({'alpha_id': alpha_id, 'location': child_url, 'error': 'Failed to get alpha details: %s' % alpha_details.status_code})
+                        else:
+                            alpha_results.append({'location': child_url, 'error': 'No alpha ID found in completed simulation'})
+                    else:
+                        processing += 1
+                else:
+                    processing += 1
+            except Exception as e:
+                alpha_results.append({'location': child_url, 'error': str(e)})
+
+        total = len(children)
+        completed = len(alpha_results)
+        status = 'completed' if total > 0 and processing == 0 and completed == total else 'processing'
+        result = {
+            'success': True,
+            'status': status,
+            'total_children': total,
+            'completed_count': completed,
+            'processing_count': processing,
+            'alpha_results': alpha_results
+        }
+        return _slim_multisim(result)
+    except Exception as e:
+        return {"error": "Error polling multisimulation: %s" % str(e)}
+
+
 # --- Payment and Financial Tools ---
 
 @mcp.tool()
@@ -5734,6 +5808,113 @@ async def lookINTO_SimError_message(locations: Sequence[str]) -> dict:
                 "raw": None
             })
     return _slim_text_lookup({"results": results}, n=2000)
+
+
+# ============================================================================
+# Progress / keep-alive heartbeat
+# ----------------------------------------------------------------------------
+# 部分 MCP 客户端（含本 IDE 内置客户端）在 Streamable HTTP 下调用工具时，会
+# 在工具执行期间等待当前请求 SSE 流上的事件；如果长时间没有任何事件就会判定
+# 超时。而 mcp SDK 的 Context.report_progress() 不会附带 related_request_id，
+# 导致进度通知被路由到独立的 GET 流而不是当前 POST 请求流，客户端收不到。
+#
+# 这里在所有工具调用外包一层心跳：执行期间定时向当前请求流发送进度通知（无
+# progressToken 时退化为日志通知），保持连接活跃，避免客户端超时。
+# ============================================================================
+
+_HEARTBEAT_INTERVAL_SECONDS = float(os.getenv("MCP_HEARTBEAT_INTERVAL_SECONDS", "5"))
+
+
+async def _emit_keepalive(ctx, progress: float, message: str) -> None:
+    """向当前请求的 SSE 流发送一条进度（或日志）通知，保持连接活跃。"""
+    if ctx is None:
+        return
+    try:
+        request_context = ctx.request_context
+    except Exception:
+        return
+    if request_context is None:
+        return
+    try:
+        meta = request_context.meta
+        progress_token = meta.progressToken if meta is not None else None
+        related_request_id = str(request_context.request_id)
+        session = request_context.session
+
+        if progress_token is not None:
+            await session.send_progress_notification(
+                progress_token=progress_token,
+                progress=progress,
+                total=None,
+                message=message,
+                related_request_id=related_request_id,
+            )
+        else:
+            # 客户端未声明 progressToken 时退化为日志通知，SSE 流仍会收到事件。
+            await session.send_log_message(
+                level="info",
+                data=message,
+                logger="brain-mcp",
+                related_request_id=related_request_id,
+            )
+    except Exception:
+        # 心跳失败绝不能影响真实工具调用。
+        pass
+
+
+async def _run_with_heartbeat(coro_factory, ctx, label: str):
+    """在心跳任务伴随下运行一个可等待对象。"""
+    if ctx is None:
+        return await coro_factory()
+    try:
+        ctx.request_id
+    except Exception:
+        # 不在有效请求上下文内，直接执行，不发送心跳。
+        return await coro_factory()
+
+    interval = _HEARTBEAT_INTERVAL_SECONDS
+    stop = asyncio.Event()
+
+    async def _beat() -> None:
+        await _emit_keepalive(ctx, 0.0, f"{label} started")
+        n = 0
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                n += 1
+                await _emit_keepalive(
+                    ctx,
+                    float(n),
+                    f"{label} ... {int(n * interval)}s elapsed",
+                )
+
+    task = asyncio.create_task(_beat())
+    try:
+        return await coro_factory()
+    finally:
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+# 用带心跳的调用包装 ToolManager.call_tool，使所有工具在长耗时期间保持连接活跃。
+_original_call_tool = mcp._tool_manager.call_tool
+
+
+async def _call_tool_with_heartbeat(name, arguments, context=None, convert_result=False):
+    async def _run():
+        return await _original_call_tool(name, arguments, context=context, convert_result=convert_result)
+
+    return await _run_with_heartbeat(_run, context, f"Running tool '{name}'")
+
+
+mcp._tool_manager.call_tool = _call_tool_with_heartbeat
+
 
 # --- Main entry point ---
 if __name__ == "__main__":
