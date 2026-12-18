@@ -14,7 +14,7 @@ import re
 import base64
 from bs4 import BeautifulSoup
 from dataclasses import dataclass, asdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 import sys
 from pathlib import Path
@@ -7416,7 +7416,29 @@ class BrainApiClient:
         except Exception as e:
             self.log(f"Failed to get user competitions: {str(e)}", "ERROR")
             raise
-            
+
+    async def get_self_themes(self, force_refresh: bool = False) -> Any:
+        """GET /users/self/themes — the account's theme catalogue.
+
+        Returns a flat list of theme records (no paging today). A short Redis
+        TTL keeps repeated PPA lookups free without hiding a newly announced
+        Power Pool theme for long. ``powerPool=true`` marks a PPA theme.
+        """
+        await self.ensure_authenticated()
+        try:
+            data = await self._cached_get(
+                f"{self.base_url}/users/self/themes",
+                namespace='self_themes', key='self',
+                redis_ttl=300, force_refresh=force_refresh,
+                op_name='get_self_themes')
+            # Defensive: tolerate a future paginated envelope.
+            if isinstance(data, dict) and isinstance(data.get('results'), list):
+                return data['results']
+            return data
+        except Exception as e:
+            self.log(f"Failed to get self themes: {str(e)}", "ERROR")
+            raise
+
     async def get_competition_details(self, competition_id: str, force_refresh: bool = False) -> Dict[str, Any]:
         """Competition metadata. Dates and rules are fixed once a competition is
         announced, so this is cached for a day rather than re-read per call."""
@@ -9997,6 +10019,217 @@ async def get_platform_setting_options() -> Dict[str, Any]:
         return _slim_text_lookup(await brain_client.get_platform_setting_options(), n=300)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
+
+# --- PPA theme attribution -------------------------------------------------
+# /users/self/themes has free-text `requirements` and ET calendar dates.
+# Matching is deliberately conservative: text the parser cannot read becomes
+# a needs_review reason instead of a silent match, so a missed PPA theme is
+# visible to the caller rather than indistinguishable from "no theme".
+_PPA_REGION_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "USA": ("USA", "UNITED STATES", "U.S.", "U.S", "US"),
+    "GLB": ("GLB", "GLOBAL"),
+    "EUR": ("EUR", "EUROPE", "EUROPEAN"),
+    "ASI": ("ASI", "ASIA", "ASIAN"),
+    "CHN": ("CHN", "CHINA", "CHINESE"),
+    "JPN": ("JPN", "JAPAN", "JAPANESE"),
+    "AMR": ("AMR", "AMERICAS"),
+    "IND": ("IND", "INDIA", "INDIAN"),
+    "DEU": ("DEU", "GERMANY", "GERMAN"),
+    "GBR": ("GBR", "UK", "U.K.", "UNITED KINGDOM", "BRITAIN"),
+    "ALL": ("ALL REGIONS", "ALL REGION", "GLOBAL REGIONS"),
+}
+_PPA_ALIAS_TO_REGION = {
+    alias: region for region, aliases in _PPA_REGION_ALIASES.items() for alias in aliases
+}
+_PPA_ALIAS_RE = re.compile(
+    r"(?<![A-Z0-9])(" + "|".join(
+        re.escape(a) for a in sorted(_PPA_ALIAS_TO_REGION, key=len, reverse=True)
+    ) + r")(?![A-Z0-9])"
+)
+_PPA_NEGATION_RE = re.compile(
+    r"\b(NOT|NO|EXCLUDE|EXCLUDING|EXCLUDED|EXCEPT|NON|WITHOUT|OTHER\s+THAN|OUTSIDE)\b[\s\-:]*$"
+)
+_PPA_DELAY_RE = re.compile(
+    r"(?<![A-Z0-9])DELAYS?\s*[-:= ]\s*(\d+(?:\s*[,/&-]\s*\d+)*)", re.IGNORECASE
+)
+_PPA_D_TOKEN_RE = re.compile(r"(?<![A-Z0-9])D\s*(\d+)(?![A-Z0-9])", re.IGNORECASE)
+
+
+def _ppa_strip_html(value: Any) -> str:
+    """Turn HTML requirements into one normalised line of plain text."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    text = BeautifulSoup(value, "html.parser").get_text(" ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _ppa_parse_regions(text: str) -> Tuple[List[str], List[str]]:
+    """Return (eligible regions, explicitly excluded regions) from requirement text."""
+    upper = text.upper()
+    found: List[Tuple[str, str]] = []
+    for m in _PPA_ALIAS_RE.finditer(upper):
+        region = _PPA_ALIAS_TO_REGION[m.group(1)]
+        lookback = upper[max(0, m.start() - 48):m.start()].rstrip()
+        excluded = bool(_PPA_NEGATION_RE.search(lookback))
+        found.append((region, "excluded" if excluded else "eligible"))
+    eligible = sorted({r for r, kind in found if kind == "eligible"})
+    excluded = sorted({r for r, kind in found if kind == "excluded"})
+    return [r for r in eligible if r not in excluded], excluded
+
+
+def _ppa_parse_delays(text: str) -> List[int]:
+    """Extract Delay tokens such as 'Delay-1', 'D1', 'delay 0/1'."""
+    if not text:
+        return []
+    delays: set = set()
+    for m in _PPA_DELAY_RE.finditer(text):
+        delays.update(int(n) for n in re.findall(r"\d+", m.group(1)))
+    for m in _PPA_D_TOKEN_RE.finditer(text.upper()):
+        delays.add(int(m.group(1)))
+    return sorted(d for d in delays if 0 <= d <= 5)
+
+
+def _ppa_parse_date(value: Any) -> Optional[date]:
+    """Parse a platform YYYY-MM-DD calendar date (ET), tolerating slashes/timestamps."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()[:10]
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _ppa_eastern_now() -> Tuple[datetime, str]:
+    """Current US Eastern wall time; zoneinfo handles EST/EDT automatically."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")), "zoneinfo"
+    except Exception:
+        # Fallback for a stripped Python image without tzdata: US DST is the
+        # 2nd Sunday of March 02:00 EST -> 1st Sunday of November 02:00 EDT.
+        now_utc = datetime.now(timezone.utc)
+
+        def nth_sunday(year: int, month: int, n: int) -> datetime:
+            first = datetime(year, month, 1, tzinfo=timezone.utc)
+            return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (n - 1))
+
+        dst_start = nth_sunday(now_utc.year, 3, 2) + timedelta(hours=7)
+        dst_end = nth_sunday(now_utc.year, 11, 1) + timedelta(hours=6)
+        hours = -4 if dst_start <= now_utc < dst_end else -5
+        return now_utc.astimezone(timezone(timedelta(hours=hours))), "manual_dst"
+
+
+def _ppa_evaluate(theme: Dict[str, Any], region: str, delay: int,
+                  today_et: date) -> Tuple[Dict[str, Any], List[str]]:
+    """Judge one PPA theme against region/delay and the ET calendar date."""
+    requirements = _ppa_strip_html(theme.get('requirements'))
+    name = _ppa_strip_html(theme.get('name'))
+    regions, excluded = _ppa_parse_regions(requirements)
+    delays = _ppa_parse_delays(requirements) or _ppa_parse_delays(name)
+    start = _ppa_parse_date(theme.get('startDate'))
+    end = _ppa_parse_date(theme.get('endDate'))
+
+    reasons: List[str] = []
+    if start and end:
+        if today_et < start:
+            reasons.append(f"upcoming(starts {start.isoformat()})")
+        elif today_et > end:
+            reasons.append(f"expired(ended {end.isoformat()})")
+    else:
+        reasons.append("dates_unparsed")
+
+    if region in excluded:
+        reasons.append("region_excluded")
+    elif not regions:
+        reasons.append("region_unparsed")
+    elif region not in regions:
+        reasons.append("region_mismatch")
+    if not delays:
+        reasons.append("delay_unparsed")
+    elif delay not in delays:
+        reasons.append("delay_mismatch")
+
+    summary: Dict[str, Any] = {
+        "id": theme.get('id'),
+        "name": name,
+        "multiplier": theme.get('multiplier'),
+        "startDate": theme.get('startDate'),
+        "endDate": theme.get('endDate'),
+        "requirements": requirements,
+        "parsed": {"regions": regions, "delays": delays, "excluded_regions": excluded},
+        "recommendedDatasets": theme.get('recommendedDatasets') or [],
+        "status": "active" if not reasons else "rejected",
+        "reasons": reasons,
+    }
+    return summary, reasons
+
+
+@mcp.tool()
+async def ppa_themes(region: str, delay: int, force_refresh: bool = False) -> Dict[str, Any]:
+    """Resolve the ACTIVE Power Pool (PPA) theme for a region/delay configuration.
+
+    Reads GET /users/self/themes, keeps only `powerPool=true` entries, parses
+    region and Delay out of each `requirements` field, and checks the theme's
+    startDate/endDate against the CURRENT US Eastern calendar date (EST/EDT is
+    resolved by zoneinfo, so callers never pass a date or a UTC offset).
+
+    Args:
+        region: BRAIN region code, e.g. "USA", "GLB", "ASI", "CHN" (case-insensitive).
+        delay: Simulation delay, normally 0 or 1.
+        force_refresh: Optional. Bypass the 5-minute theme cache.
+
+    Returns:
+        matched: active PPA themes for this region/delay, with cleaned rules and
+            recommended datasets. Empty means no PPA theme is currently active.
+        rejected: other PPA themes with concrete reason codes (expired,
+            region_mismatch, delay_mismatch, *_unparsed for manual review).
+        now_et / et_date: the exact Eastern timestamp used for the decision.
+    """
+    region_norm = str(region or "").strip().upper()
+    valid_regions = sorted(_PPA_REGION_ALIASES)
+    if region_norm not in valid_regions:
+        return {"error": f"Invalid region {region!r}", "valid_regions": valid_regions}
+    try:
+        delay_i = int(delay)
+    except (TypeError, ValueError):
+        return {"error": "delay must be an integer (0 or 1)", "valid_delays": [0, 1]}
+    if not 0 <= delay_i <= 5:
+        return {"error": f"Invalid delay {delay!r}", "valid_delays": [0, 1]}
+
+    now_et, tz_source = _ppa_eastern_now()
+    today_et = now_et.date()
+    try:
+        raw = await brain_client.get_self_themes(force_refresh=force_refresh)
+    except Exception as e:
+        return {"error": str(e)}
+
+    themes = raw if isinstance(raw, list) else []
+    ppa = [t for t in themes if isinstance(t, dict)
+           and str(t.get('powerPool', '')).strip().lower() in ('true', '1', 'yes')]
+    matched: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    for theme in ppa:
+        summary, reasons = _ppa_evaluate(theme, region_norm, delay_i, today_et)
+        (rejected if reasons else matched).append(summary)
+
+    needs_review = [t['id'] for t in matched + rejected
+                    if any('unparsed' in r for r in t['reasons'])]
+    return {
+        "region": region_norm,
+        "delay": delay_i,
+        "now_et": now_et.isoformat(),
+        "et_date": today_et.isoformat(),
+        "tz_source": tz_source,
+        "total_ppa_themes": len(ppa),
+        "matched_count": len(matched),
+        "matched": matched,
+        "rejected": rejected,
+        "needs_review": needs_review,
+    }
+
 
 @mcp.tool()
 async def performance_comparison(alpha_id: str, competition: Optional[str] = None,
