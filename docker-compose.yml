@@ -33,10 +33,21 @@ services:
       retries: 3
 
   redis:
-    image: redis:6-alpine
+    # 2026-09-17: 6.2 已 EOL，升到 8.x（客户端 redis-py 已是 8.1）。
+    # Redis 8 首次启动会把旧的单文件 appendonly.aof 自动迁移进 appendonlydir/，
+    # 这是单向的：退回 redis:6 前必须先从备份恢复，否则 appendonly yes 会以空库启动。
+    image: redis:8-alpine
     container_name: mcp-redis
     restart: unless-stopped
-    command: redis-server --appendonly yes --appendfsync everysec
+    # Redis is now only the HOT tier: immutable platform data (datafields,
+    # datasets, operators, alpha records and PnL) lives in the permanent on-disk
+    # store under ./cache, which is 19x smaller compressed and costs no RAM.
+    # A cap plus volatile-lru turns memory pressure into eviction of TTL'd cache
+    # entries instead of the previous behaviour (no cap + noeviction), where
+    # exhausting RAM made every write fail.
+    command: >-
+      redis-server --appendonly yes --appendfsync everysec
+      --maxmemory 512mb --maxmemory-policy volatile-lru
     volumes:
       - redis_data:/data
     ports:
