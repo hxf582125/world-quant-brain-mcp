@@ -353,7 +353,7 @@ All Region Competition 2026 只给 **RA Parent** 类型、**delay 1** 的 alpha 
 
 父 alpha 的 `MATCHES_COMPETITION` 检查直接返回 `ARC2026`，可据此确认这条确实计分。
 
-`create_multi_simulation` 同样接受 `type="REGION_AGNOSTIC"`，一次最多 10 个表达式。
+`create_multi_simulation` 与 `submit_multi_simulation` 同样接受 `type="REGION_AGNOSTIC"`，一次最多 10 个表达式。
 
 SUPER 专用的 `selection_handling` / `selection_limit` / `component_activation` 在这个类型下会被平台逐个报错，本服务已自动剔除。region / universe / delay 的组合在本地先校验，错了立刻报错并指出正确取值，不必等平台的 400。
 
@@ -393,6 +393,18 @@ QUICK 的返回带 `simulation_mode: "QUICK"` 和 `quick_mode_note`，避免下�
 | `get_glossary_terms` | 启动完整 Playwright 浏览器 | 磁盘读取 |
 
 术语表是一篇几乎不变的文章，此前每次调用都要拉起一个无头浏览器，现已永久存盘。帖子正文写定后不变、评论增长缓慢，按 `FORUM_POST_TTL_SECONDS`（默认 24h）缓存，`force_refresh=true` 可强制回源。
+
+### 每日回测额度与 underutilized 标记
+
+- **回测额度**：平台在每次 `POST /simulations` 的响应头里给出当天的回测额度 `x-ratelimit-remaining` / `x-ratelimit-limit`（例如 5000）。服务记下最近一次读数，存在 Redis 里，所有进程共用。
+  - 回测类工具（`create_simulation`、`create_multi_simulation`、`submit_multi_simulation`）的结果都附带 `sim_quota`。
+  - `get_simulation_quota` 直接读最近一次读数，不发请求。`get_api_traffic_status` 也包含这项。
+  - `stale=true` 表示读数来自之前的平台日（按美东时间），额度在那之后已经重置。
+  - `charged` 表示上一次 POST 是否扣了额度。
+- **underutilized**：平台给数据集和字段都加了 `underutilized` 标记。回测只用带这个标记的字段时，不扣每日额度。
+  - `get_datasets` 和 `get_datafields` 的每一行都带这个标记（有的话还带 `themes`），facets 里也统计了 true/false/unknown 的数量。
+  - 两个工具都新增了 `underutilized=True/False` 参数，用来筛选。
+  - 平台加这个标记之前存下的目录读不到它，会显示为 `unknown`，结果里会提示用 `sync_platform_cache` 刷新。
 
 ### 数据目录的完整性（重要）
 
@@ -521,6 +533,19 @@ scope="alphas"      # 刷新指定 alpha_ids 的详情与 PnL
 完整字段参考 `.env.example`。
 
 ---
+
+### Osmosis 点数与 SPC 提交管理
+
+`osmosis_spc_functions.py`，直接读写平台（不走 alpha 缓存：缓存里的点数和状态可能是 7 天前的）。所有写操作默认 `dry_run=true`，只返回计划；传 `dry_run=false` 才真正写入。
+
+| 操作 | Osmosis | SPC |
+|---|---|---|
+| 查 | `osmosis_summary`（可分配 scope 与平台合计）、`osmosis_list_points`（按区分页列出持点 alpha + 每个 scope 是否正好 100,000 点 / ≥10 条）、`osmosis_get_points` | `get_spc_submissions`、`get_spc_submission`、`get_spc_leaderboard` |
+| 增 / 改 | `osmosis_set_points({"ID": 8000})`：先减后加，逐条写后回读校验，第一条失败即停，并预测改后 scope 合计；`osmosis_scale_scope`（等比缩放到正好 100,000） | `create_spc_submission`、`set_spc_submission_weight` |
+| 删 | `osmosis_set_points({"ID": null})`（平台拒绝 0，清点数要发 null） | `withdraw_spc_submissions`（平台没有 DELETE：权重设 0 即停用） |
+| 清空 | `osmosis_clear_points`（指定 alpha / 整个 scope / `all_scopes=true` 全部） | `clear_spc_submissions`（所有权重 >0 的提交设为 0） |
+
+点数每周日 23:59（美东）锁定，从 8 天后的周一开始生效。离线测试：`test_osmosis_spc.py`。
 
 ## 四、在 Claude Code 中配置使用
 

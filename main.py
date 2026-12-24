@@ -7,13 +7,14 @@ A comprehensive Model Context Protocol (MCP) server for WorldQuant BRAIN platfor
 import json
 import time
 import asyncio
+from zoneinfo import ZoneInfo
 import logging
 from typing import Dict, List, Optional, Any, Tuple, Union, Sequence
 import re
 import base64
 from bs4 import BeautifulSoup
 from dataclasses import dataclass, asdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 import sys
 from pathlib import Path
@@ -76,6 +77,27 @@ def _normalize_simulation_mode(mode: Optional[str]) -> str:
         raise ValueError(
             f'simulation_mode must be one of {list(_SIMULATION_MODES)}; got "{mode}"')
     return value
+
+
+def _validate_multisim_type_settings(sim_type: str, region: str, universe: str,
+                                     delay: int) -> Optional[str]:
+    """Validate the type/region/universe/delay combination shared by all
+    multisimulation entry points. Returns an error message, or None when valid.
+    """
+    normalized_type = (sim_type or "REGULAR").strip().upper()
+    if normalized_type not in ("REGULAR", "REGION_AGNOSTIC"):
+        return f'type must be "REGULAR" or "REGION_AGNOSTIC"; got "{sim_type}"'
+    if normalized_type == "REGION_AGNOSTIC":
+        if region.upper() != "ALL":
+            return f'type="REGION_AGNOSTIC" requires region="ALL"; got "{region}"'
+        if universe.upper() not in _REGION_AGNOSTIC_UNIVERSES:
+            return (f'region="ALL" supports universe '
+                    f'{sorted(_REGION_AGNOSTIC_UNIVERSES)}; got "{universe}"')
+        if delay != 1:
+            return f'type="REGION_AGNOSTIC" only runs at delay=1; got {delay}'
+    elif region.upper() == "ALL":
+        return 'region="ALL" is only available to type="REGION_AGNOSTIC"'
+    return None
 
 
 class SimulationSettings(BaseModel):
@@ -1285,6 +1307,9 @@ class BrainApiClient:
         # redis_client is created further down; the limiter is attached to it in
         # _attach_rate_limiter_backend() once that connection exists.
         self.rate_limiter = EndpointRateLimiter(self.log, safety=_rl_safety)
+        # Last daily simulation quota read from a POST /simulations response
+        # (x-ratelimit-remaining / x-ratelimit-limit). Shared through Redis.
+        self.sim_quota: Optional[Dict[str, Any]] = None
         self._auth_lock = asyncio.Lock()
         self._self_user_id: Optional[str] = None
         self._self_user_id_lock = asyncio.Lock()
@@ -1924,6 +1949,69 @@ class BrainApiClient:
             self._forum_rate_limit_until = now + self._forum_rate_limit_seconds
             return None
     
+    _SIM_QUOTA_KEY = 'sim_quota:last'
+
+    def _observe_sim_quota(self, response: Optional[requests.Response]) -> None:
+        """Record the daily simulation quota the platform reports on POST /simulations.
+
+        The platform returns ``x-ratelimit-remaining`` / ``x-ratelimit-limit``
+        (the daily simulation budget, e.g. 5000) on every simulation POST. A
+        POST whose remaining equals the limit did not consume quota (e.g. a
+        simulation using only fields flagged ``underutilized``).
+        """
+        if response is None:
+            return
+        try:
+            rem = response.headers.get('x-ratelimit-remaining')
+            lim = response.headers.get('x-ratelimit-limit')
+            if rem is None:
+                return
+            now = datetime.now(ZoneInfo("America/New_York"))
+            prev = self.sim_quota_status(include_stale=True) or {}
+            rec = {
+                'remaining': int(float(rem)),
+                'limit': int(float(lim)) if lim is not None else None,
+                'observed_at': now.isoformat(timespec='seconds'),
+                'day_et': now.date().isoformat(),
+                'status_code': response.status_code,
+            }
+            if rec['limit']:
+                rec['used'] = rec['limit'] - rec['remaining']
+                rec['charged'] = rec['remaining'] < rec['limit'] and (
+                    prev.get('day_et') != rec['day_et']
+                    or prev.get('remaining') is None
+                    or rec['remaining'] < prev['remaining'])
+            self.sim_quota = rec
+            if self.redis_client:
+                try:
+                    self.redis_client.set(self._SIM_QUOTA_KEY, json.dumps(rec))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def sim_quota_status(self, include_stale: bool = False) -> Optional[Dict[str, Any]]:
+        """Latest observed daily simulation quota (any process sharing Redis)."""
+        rec = None
+        if self.redis_client:
+            try:
+                raw = self.redis_client.get(self._SIM_QUOTA_KEY)
+                if raw:
+                    rec = json.loads(raw)
+            except Exception:
+                rec = None
+        rec = rec or self.sim_quota
+        if not rec:
+            return None
+        rec = dict(rec)
+        today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+        rec['stale'] = rec.get('day_et') != today
+        if rec['stale']:
+            if not include_stale:
+                rec['note'] = ('Last reading is from an earlier platform day (US Eastern); '
+                               'the quota has reset since. The next simulation POST refreshes it.')
+        return rec
+
     async def _request(self, method: str, url: str, **kwargs) -> requests.Response:
         """Run blocking requests I/O in a worker thread to avoid blocking the asyncio event loop.
 
@@ -1954,6 +2042,8 @@ class BrainApiClient:
                     timeout=asyncio_timeout
                 )
                 self.rate_limiter.observe(bucket, response)
+                if method.upper() == 'POST' and absolute_url.rstrip('/').endswith('/simulations'):
+                    self._observe_sim_quota(response)
                 return response
             except asyncio.TimeoutError:
                 self.log(f"Request asyncio timeout for {method} {absolute_url} after {asyncio_timeout}s", "ERROR")
@@ -2313,11 +2403,21 @@ class BrainApiClient:
             if jwt_token and time.time() < self._auth_validated_until:
                 return
 
+            # Shared login (2026-11-28): a fresh process (every `docker exec mcp python -` helper is one) used to log
+            # in on its own; under load the platform answered 429 to /authentication. Reuse the JWT another process
+            # stored in redis; it is validated below like the process's own token.
+            if not jwt_token:
+                shared = self._shared_jwt_get()
+                if shared:
+                    self.session.cookies.set('t', shared, domain='api.worldquantbrain.com', path='/')
+                    jwt_token = shared
+
             if jwt_token:
                 try:
                     response = await self._request('GET', f"{self.base_url}/authentication")
                     if response.status_code == 200:
                         self._auth_validated_until = time.time() + self._auth_check_ttl_seconds
+                        self._shared_jwt_put(jwt_token)
                         return
                     if response.status_code == 401:
                         self.log("❌ JWT token expired or invalid (401)", "INFO")
@@ -2339,6 +2439,27 @@ class BrainApiClient:
 
             self.log("🔄 Re-authenticating...", "INFO")
             await self._authenticate_unlocked(self.auth_credentials['email'], self.auth_credentials['password'])
+            try:
+                self._shared_jwt_put(self.session.cookies.get('t'))
+            except Exception:
+                pass
+
+    def _shared_jwt_get(self) -> Optional[str]:
+        """JWT stored by another process of this account (redis key auth:jwt), or None."""
+        try:
+            rc = getattr(self, 'redis_client', None)
+            return (rc.get('auth:jwt') or None) if rc is not None else None
+        except Exception:
+            return None
+
+    def _shared_jwt_put(self, token: Optional[str]) -> None:
+        """Publish a validated JWT for other processes; 3 hours, shorter than the platform's token life."""
+        try:
+            rc = getattr(self, 'redis_client', None)
+            if rc is not None and token:
+                rc.set('auth:jwt', token, ex=3 * 3600)
+        except Exception:
+            pass
     
     async def get_self_user_id(self) -> Optional[str]:
         """The account's own user id, fetched once per process.
@@ -4587,11 +4708,79 @@ class BrainApiClient:
             self.log(f"Failed to get leaderboard: {str(e)}", "ERROR")
             raise
 
-    # --- SPC (Systematic Predictions Challenge) ---
+    async def get_genius_board(self, season: Optional[str] = None, force_refresh: bool = False,
+                               with_leader: bool = False) -> List[Dict[str, Any]]:
+        """Every user's six dimensions for a season: /consultant/boards/genius?date=<quarter start>&aggregate=user.
 
-    SPC_MODELS = ("gpt", "claude", "gemini", "deepseek", "kimi", "qwen", "glm", "llama", "minimax", "mistral")
+        ~170 pages of 100, so the merged board is kept on disk for 6 hours (namespace genius_board). With
+        ``with_leader`` the consultant leader board (value factor, weight factor, mean prod / self correlation)
+        is merged in by user (another ~150 pages, cached the same way).
+        """
+        await self.ensure_authenticated()
+        if not season:
+            now = datetime.now(ZoneInfo("America/New_York"))
+            season = f"{now.year}-{(now.month - 1) // 3 * 3 + 1:02d}-01"
+
+        async def pages(path: str, ns: str, key: str) -> List[Dict[str, Any]]:
+            if not force_refresh:
+                env = await self.store.get_envelope(ns, key)
+                if env and env.get('payload') and time.time() - (env.get('fetched_at') or 0) <= 6 * 3600:
+                    return env['payload']
+            first = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset=0", op_name=ns)
+            rows = list(first.get('results') or [])
+            total = int(first.get('count') or 0)
+            sem = asyncio.Semaphore(3)
+
+            async def one(off: int):
+                async with sem:
+                    j = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset={off}", op_name=ns)
+                    return j.get('results') or []
+            for chunk in await asyncio.gather(*(one(o) for o in range(100, total, 100))):
+                rows.extend(chunk)
+            if rows:
+                await self.store.put(ns, key, rows)
+            return rows
+
+        board = await pages(f"/consultant/boards/genius?date={season}&aggregate=user", 'genius_board', season)
+        if with_leader:
+            lead = await pages("/consultant/boards/leader?aggregate=user", 'leader_board', 'current')
+            by = {r.get('user'): r for r in lead if r.get('user')}
+            board = [{**u, **{k: v for k, v in (by.get(u.get('user')) or {}).items() if k not in u}} for u in board]
+        return board
+
+    async def get_genius_ranking(self, season: Optional[str] = None, overrides: Optional[Dict[str, float]] = None,
+                                 user_id: Optional[str] = None, base_alpha_count: int = 40, top_n: int = 0,
+                                 force_refresh: bool = False) -> Dict[str, Any]:
+        import genius_rank
+        board = await self.get_genius_board(season, force_refresh=force_refresh)
+        uid = user_id or await self.get_self_user_id()
+        out = genius_rank.analyse(board, uid, overrides=overrides, base_alpha_count=base_alpha_count, top_n=top_n)
+        out['season'] = season or 'current quarter'
+        return out
+
+    # --- SPC (Systematic Predictions Challenge) ---
+    # Contract re-verified against OPTIONS /competitions/spc/submissions on 2026-12-06:
+    # - `model`+`modelVersion` were replaced (2026-10-15) by one `modelFamily` enum, fetched live.
+    # - sampleOutput (<=100000 chars) is a JSON array of 7-field records (2026-09-04);
+    #   the old {"ISIN|MIC": score} map is obsolete.
+    # - investment_horizon must be < 60 days for new submissions (2026-12-02 notice).
+    # - Identical prompt/sampleOutput across submissions -> both are decommissioned (2026-10-21).
+    # - Active cap counts submission slots with weight > 0 (50).
+
     SPC_FREQUENCIES = ("daily", "weekly", "monthly", "quarterly")
-    _SPC_ISIN_MIC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]\|[A-Z0-9]{4}$")
+    SPC_LEGACY_FAMILY = {
+        "kimi": "moonshotai.kimi-k2.5",
+        "deepseek": "deepseek.v3.2",
+        "qwen": "qwen.qwen3-235b-a22b-2507-v1:0",
+    }
+    SPC_RECORD_FIELDS = ("company_name", "ticker", "isin", "mic",
+                         "confidence_score", "investment_horizon", "return_prediction")
+    SPC_MAX_PROMPT = 10000
+    SPC_MAX_SAMPLE = 100000
+    SPC_MAX_HORIZON_EXCLUSIVE = 60
+    SPC_ACTIVE_CAP = 50
+    _SPC_ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+    _SPC_MIC_RE = re.compile(r"^[A-Z0-9]{4}$")
 
     @staticmethod
     def _spc_isin_checksum_valid(isin: str) -> bool:
@@ -4614,15 +4803,19 @@ class BrainApiClient:
         return total % 10 == 0
 
     def _validate_spc_sample_output(self, sample_output: str) -> List[str]:
-        """Validate an SPC sample output string against the competition contract.
+        """Validate an SPC sample output string against the current contract.
 
-        Checks: parseable JSON object, ISIN|MIC key format, ISIN checksum,
-        numeric confidence scores within [-1, 1]. Returns a list of error strings.
+        Expects a JSON array of records with company_name, ticker (no spaces), isin
+        (checksum-valid), mic, confidence_score in [-1, 1] (carries direction),
+        investment_horizon integer in 1..59, return_prediction >= 0.
         """
         errors: List[str] = []
-        stripped = (sample_output or "").strip()
+        raw = sample_output or ""
+        stripped = raw.strip()
         if not stripped:
             return ["sample_output is empty"]
+        if len(raw) > self.SPC_MAX_SAMPLE:
+            errors.append(f"sample_output exceeds {self.SPC_MAX_SAMPLE} characters ({len(raw)})")
         if stripped.startswith("```") or stripped.endswith("```"):
             errors.append("sample_output contains markdown code fences; must be pure JSON")
         try:
@@ -4630,50 +4823,121 @@ class BrainApiClient:
         except json.JSONDecodeError as exc:
             errors.append(f"sample_output is not valid JSON: {exc.msg} at line {exc.lineno}, column {exc.colno}")
             return errors
-        if not isinstance(data, dict):
-            errors.append("sample_output top-level value must be a JSON object")
+        if isinstance(data, dict):
+            errors.append("sample_output is the obsolete {\"ISIN|MIC\": score} map; the platform now expects "
+                          "an array of records {company_name, ticker, isin, mic, confidence_score, "
+                          "investment_horizon, return_prediction}")
             return errors
-        if not data:
-            errors.append("sample_output object must not be empty")
-        for key, value in data.items():
-            if not self._SPC_ISIN_MIC_RE.match(str(key)):
-                errors.append(f"invalid key format, expected ISIN|MIC: {key!r}")
+        if not isinstance(data, list) or not data:
+            errors.append("sample_output must be a non-empty JSON array of records")
+            return errors
+        seen: set = set()
+        for i, rec in enumerate(data):
+            if not isinstance(rec, dict):
+                errors.append(f"[{i}] is not an object")
                 continue
-            isin = str(key).split("|", 1)[0]
-            if not self._spc_isin_checksum_valid(isin):
-                errors.append(f"invalid ISIN checksum: {isin}")
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                errors.append(f"confidence score must be numeric for {key!r}")
-            elif not math.isfinite(value):
-                errors.append(f"confidence score must be finite for {key!r}")
-            elif value < -1.0 or value > 1.0:
-                errors.append(f"confidence score out of [-1, 1] for {key!r}: {value}")
+            missing = [f for f in self.SPC_RECORD_FIELDS if f not in rec]
+            if missing:
+                errors.append(f"[{i}] missing fields {missing}")
+                continue
+            isin, mic, ticker = rec["isin"], rec["mic"], rec["ticker"]
+            if not (isinstance(isin, str) and self._SPC_ISIN_RE.match(isin) and self._spc_isin_checksum_valid(isin)):
+                errors.append(f"[{i}] invalid ISIN {isin!r}")
+            if not (isinstance(mic, str) and self._SPC_MIC_RE.match(mic)):
+                errors.append(f"[{i}] invalid MIC {mic!r}")
+            if not isinstance(ticker, str) or not ticker or " " in ticker:
+                errors.append(f"[{i}] ticker {ticker!r} is empty or contains a space")
+            if not isinstance(rec["company_name"], str) or not rec["company_name"].strip():
+                errors.append(f"[{i}] company_name is empty")
+            cs, ih, rp = rec["confidence_score"], rec["investment_horizon"], rec["return_prediction"]
+            if isinstance(cs, bool) or not isinstance(cs, (int, float)) or not math.isfinite(cs) or not -1 <= cs <= 1:
+                errors.append(f"[{i}] confidence_score {cs!r} must be a number in [-1, 1]")
+            if (isinstance(ih, bool) or not isinstance(ih, int)
+                    or not 1 <= ih < self.SPC_MAX_HORIZON_EXCLUSIVE):
+                errors.append(f"[{i}] investment_horizon {ih!r} must be an integer in 1..{self.SPC_MAX_HORIZON_EXCLUSIVE - 1}")
+            if isinstance(rp, bool) or not isinstance(rp, (int, float)) or not math.isfinite(rp) or rp < 0:
+                errors.append(f"[{i}] return_prediction {rp!r} must be a number >= 0")
+            key = f"{isin}|{mic}"
+            if key in seen:
+                errors.append(f"[{i}] duplicate instrument {key}")
+            seen.add(key)
         return errors
 
     def _validate_spc_fields(
         self,
         name: Optional[str] = None,
         prompt: Optional[str] = None,
-        model: Optional[str] = None,
+        model_family: Optional[str] = None,
         weight: Optional[float] = None,
         update_frequency: Optional[str] = None,
+        allowed_families: Optional[Sequence[str]] = None,
     ) -> List[str]:
         """Validate SPC submission metadata fields. Only non-None fields are checked."""
         errors: List[str] = []
-        if name is not None and len(name) > 200:
-            errors.append(f"name exceeds 200 characters ({len(name)})")
+        if name is not None:
+            if not name.strip():
+                errors.append("name is empty")
+            if len(name) > 200:
+                errors.append(f"name exceeds 200 characters ({len(name)})")
         if prompt is not None:
             if not prompt.strip():
                 errors.append("prompt is empty")
-            if len(prompt) > 10000:
-                errors.append(f"prompt exceeds 10000 characters ({len(prompt)})")
-        if model is not None and model not in self.SPC_MODELS:
-            errors.append(f"model must be one of {list(self.SPC_MODELS)}, got {model!r}")
+            if len(prompt) > self.SPC_MAX_PROMPT:
+                errors.append(f"prompt exceeds {self.SPC_MAX_PROMPT} characters ({len(prompt)})")
+        if model_family is not None and allowed_families is not None and model_family not in allowed_families:
+            errors.append(f"model_family {model_family!r} is not offered by the platform; "
+                          f"see get_spc_submission_options")
         if update_frequency is not None and update_frequency not in self.SPC_FREQUENCIES:
             errors.append(f"update_frequency must be one of {list(self.SPC_FREQUENCIES)}, got {update_frequency!r}")
-        if weight is not None and not (0.0 <= float(weight) <= 1.0):
-            errors.append(f"weight must be between 0 and 1, got {weight}")
+        if weight is not None:
+            try:
+                w = float(weight)
+                if not 0.0 <= w <= 1.0:
+                    errors.append(f"weight must be between 0 and 1, got {weight}")
+                elif round(w, 2) != w:
+                    errors.append(f"weight {weight} has more than 2 decimal places")
+            except (TypeError, ValueError):
+                errors.append(f"weight {weight!r} is not numeric")
         return errors
+
+    async def get_spc_submission_options(self) -> Dict[str, Any]:
+        """Live submission schema from OPTIONS: model families, frequencies, limits, status meanings."""
+        await self.ensure_authenticated()
+        try:
+            response = await self._request('OPTIONS', f"{self.base_url}/competitions/spc/submissions")
+            response.raise_for_status()
+            post = response.json().get("actions", {}).get("POST", {})
+        except Exception as e:
+            self.log(f"Failed to get SPC submission options: {str(e)}", "ERROR")
+            raise
+        families = []
+        for group in (post.get("modelFamily", {}).get("choices") or []):
+            for item in group.get("items") or []:
+                families.append({"value": item.get("value"), "label": item.get("label"), "group": group.get("value")})
+        return {
+            "model_families": families,
+            "update_frequencies": [c.get("value") for c in (post.get("updateFrequency", {}).get("choices") or [])],
+            "limits": {
+                "name": post.get("name", {}).get("maxLength"),
+                "prompt": post.get("prompt", {}).get("maxLength"),
+                "sampleOutput": post.get("sampleOutput", {}).get("maxLength"),
+                "weight": {k: post.get("weight", {}).get(k) for k in ("minValue", "maxValue", "rounding")},
+                "investment_horizon": f"< {self.SPC_MAX_HORIZON_EXCLUSIVE} days (2026-12-02 notice)",
+                "active_submissions": self.SPC_ACTIVE_CAP,
+            },
+            "statuses": post.get("status", {}).get("choices"),
+        }
+
+    async def _spc_list_all_submissions(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = await self.get_spc_submissions(limit=100, offset=offset)
+            results = page.get("results") or []
+            out += results
+            if not page.get("next") or not results:
+                return out
+            offset += len(results)
 
     async def get_spc_submissions(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
         """List the current user's SPC prompt submissions."""
@@ -4695,40 +4959,71 @@ class BrainApiClient:
         name: str,
         prompt: str,
         sample_output: str,
-        model: str,
-        model_version: str,
+        model_family: str,
         weight: float,
         update_frequency: str,
         skip_validation: bool = False,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Create a new SPC prompt submission."""
+        """Create a new SPC prompt submission (modelFamily contract, 2026-10+)."""
         await self.ensure_authenticated()
+        model_family = self.SPC_LEGACY_FAMILY.get(model_family, model_family)
+        warnings: List[str] = []
         if not skip_validation:
-            errors = self._validate_spc_fields(name, prompt, model, weight, update_frequency)
+            options = await self.get_spc_submission_options()
+            allowed = [f["value"] for f in options["model_families"]]
+            errors = self._validate_spc_fields(name, prompt, model_family, weight, update_frequency, allowed)
             errors += self._validate_spc_sample_output(sample_output)
+            live = await self._spc_list_all_submissions()
+            for s in live:
+                try:
+                    live_weight = float(s.get("weight") or 0)
+                except (TypeError, ValueError):
+                    live_weight = 0.0
+                if live_weight <= 0:
+                    continue
+                if (s.get("prompt") or "").strip() == prompt.strip():
+                    errors.append(f"prompt is identical to live submission {s.get('id')} "
+                                  f"(duplicates get both submissions decommissioned)")
+                if (s.get("sampleOutput") or "").strip() == (sample_output or "").strip():
+                    errors.append(f"sample_output is identical to live submission {s.get('id')} "
+                                  f"(duplicates get both submissions decommissioned)")
+            active = sum(1 for s in live if float(s.get("weight") or 0) > 0)
+            if active >= self.SPC_ACTIVE_CAP:
+                (warnings if dry_run else errors).append(f"{active} submissions already have weight > 0 (cap {self.SPC_ACTIVE_CAP}); "
+                              f"set one to 0 first or the platform answers 429")
             if errors:
                 return {
                     "error": "Local validation failed; nothing was submitted",
                     "validation_errors": errors,
                     "hint": "Fix the errors or pass skip_validation=true to submit anyway",
                 }
+            if update_frequency != "daily":
+                warnings.append("weight changes on non-daily prompts only take effect after the current cycle")
         payload = {
             "name": name,
             "prompt": prompt,
             "sampleOutput": sample_output,
-            "model": model,
-            "modelVersion": model_version,
+            "modelFamily": model_family,
             "weight": round(float(weight), 2),
             "updateFrequency": update_frequency,
         }
+        if dry_run:
+            return {"dry_run": True, "would_submit": {**payload, "prompt": f"<{len(prompt)} chars>",
+                                                      "sampleOutput": f"<{len(sample_output)} chars>"},
+                    "warnings": warnings}
         try:
             response = await self._request(
                 'POST', f"{self.base_url}/competitions/spc/submissions", json=payload
             )
-            if response.status_code == 400:
-                return {"error": "Server rejected the submission", "details": self._response_payload(response)}
+            if response.status_code in (400, 429):
+                return {"error": "Server rejected the submission", "status_code": response.status_code,
+                        "details": self._response_payload(response)}
             response.raise_for_status()
-            return response.json()
+            result = response.json()
+            if warnings and isinstance(result, dict):
+                result["warnings"] = warnings
+            return result
         except Exception as e:
             self.log(f"Failed to create SPC submission: {str(e)}", "ERROR")
             raise
@@ -4738,7 +5033,8 @@ class BrainApiClient:
 
         The API only allows changing weight after creation; all other fields are
         immutable. To change a prompt's content, create a new submission and set
-        the old one's weight to 0.
+        the old one's weight to 0. Daily prompts pick up the change at the next run;
+        weekly/monthly/quarterly ones only after the current cycle ends.
         """
         await self.ensure_authenticated()
         errors = self._validate_spc_fields(weight=weight)
@@ -4750,8 +5046,9 @@ class BrainApiClient:
                 f"{self.base_url}/competitions/spc/submissions/{submission_id}",
                 json={"weight": round(float(weight), 2)},
             )
-            if response.status_code == 400:
-                return {"error": "Server rejected the update", "details": self._response_payload(response)}
+            if response.status_code in (400, 429):
+                return {"error": "Server rejected the update", "status_code": response.status_code,
+                        "details": self._response_payload(response)}
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -7140,7 +7437,29 @@ class BrainApiClient:
         except Exception as e:
             self.log(f"Failed to get user competitions: {str(e)}", "ERROR")
             raise
-            
+
+    async def get_self_themes(self, force_refresh: bool = False) -> Any:
+        """GET /users/self/themes — the account's theme catalogue.
+
+        Returns a flat list of theme records (no paging today). A short Redis
+        TTL keeps repeated PPA lookups free without hiding a newly announced
+        Power Pool theme for long. ``powerPool=true`` marks a PPA theme.
+        """
+        await self.ensure_authenticated()
+        try:
+            data = await self._cached_get(
+                f"{self.base_url}/users/self/themes",
+                namespace='self_themes', key='self',
+                redis_ttl=300, force_refresh=force_refresh,
+                op_name='get_self_themes')
+            # Defensive: tolerate a future paginated envelope.
+            if isinstance(data, dict) and isinstance(data.get('results'), list):
+                return data['results']
+            return data
+        except Exception as e:
+            self.log(f"Failed to get self themes: {str(e)}", "ERROR")
+            raise
+
     async def get_competition_details(self, competition_id: str, force_refresh: bool = False) -> Dict[str, Any]:
         """Competition metadata. Dates and rules are fixed once a competition is
         announced, so this is cached for a day rather than re-read per call."""
@@ -7732,6 +8051,48 @@ def _neg_date(value):
     return tuple(-int(p) for p in str(value or "0-0-0").split("-")[:3] if p.isdigit()) or (0,)
 
 
+def _with_sim_quota(result):
+    """Attach the latest daily simulation quota reading to a dict result."""
+    try:
+        q = brain_client.sim_quota_status()
+    except Exception:
+        q = None
+    if q and isinstance(result, dict):
+        return {**result, "sim_quota": q}
+    return result
+
+
+def _underutilized_facet(row):
+    v = row.get("underutilized")
+    return "unknown" if v is None else ("true" if v else "false")
+
+
+def _filter_underutilized(obj, want: Optional[bool]):
+    """Keep only rows whose platform ``underutilized`` flag equals ``want``."""
+    if want is None:
+        return obj
+    payload, w = _unwrap_result(obj)
+    if not isinstance(payload, dict) or "results" not in payload:
+        return obj
+    rows = [r for r in payload.get("results", []) if isinstance(r, dict)]
+    unknown = sum(1 for r in rows if r.get("underutilized") is None)
+    kept = [r for r in rows if r.get("underutilized") is not None and bool(r.get("underutilized")) == bool(want)]
+    payload = {**payload, "results": kept, "count": len(kept),
+               "underutilized_filter": bool(want)}
+    if unknown:
+        payload["underutilized_unknown_dropped"] = unknown
+    return _rewrap(payload, w)
+
+
+def _note_underutilized_unknown(out, raw, refresh_hint):
+    unknown = sum(1 for r in raw if r.get("underutilized") is None)
+    if unknown:
+        out["underutilized_unknown"] = unknown
+        out["underutilized_hint"] = (
+            f"{unknown} row(s) come from a catalogue stored before the platform added the "
+            f"`underutilized` flag; refresh with {refresh_hint} to read it.")
+
+
 def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCount"):
     payload, w = _unwrap_result(obj)
     if not isinstance(payload, dict) or "results" not in payload:
@@ -7752,6 +8113,10 @@ def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCou
                # dateCreated is how you tell that a field is newly published; it
                # was previously dropped here, so callers could not see freshness.
                "dateCreated": f.get("dateCreated"),
+               # Platform flag: simulations that use only underutilized fields
+               # do not consume the daily simulation quota (from 2026-12-09).
+               "underutilized": f.get("underutilized"),
+               **({"themes": f.get("themes")} if f.get("themes") else {}),
                "description": _truncate(f.get("description"), 160)}
               for f in window]
 
@@ -7769,8 +8134,10 @@ def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCou
             # How many fields nobody is using yet. The default sort buries these
             # at the bottom, so surface the size of that tail explicitly.
             "userCount": _usercount_bucket,
+            "underutilized": _underutilized_facet,
         }),
     }
+    _note_underutilized_unknown(out, raw, "sync_platform_cache(scope='datafields_full', region=..., universe=..., delay=..., confirm=True)")
     if total > offset + len(fields):
         out["next_offset"] = offset + len(fields)
         out["note"] = (f"Showing {len(fields)} of {total} matching fields (sorted by {sort}). "
@@ -7824,6 +8191,8 @@ def _slim_datasets(obj, limit: int = 40, offset: int = 0, sort: str = "valueScor
                    "valueScore": d.get("valueScore"), "pyramidMultiplier": d.get("pyramidMultiplier"),
                    # dateUpdated is the dataset-level "new data landed" signal.
                    "dateUpdated": d.get("dateUpdated"),
+                   "underutilized": d.get("underutilized"),
+                   **({"themes": d.get("themes")} if d.get("themes") else {}),
                    "description": _truncate(d.get("description"), 200)})
 
     out = {
@@ -7836,8 +8205,10 @@ def _slim_datasets(obj, limit: int = 40, offset: int = 0, sort: str = "valueScor
             "category": lambda d: (d.get("category") or {}).get("id") if isinstance(d.get("category"), dict) else None,
             "subcategory": lambda d: (d.get("subcategory") or {}).get("id") if isinstance(d.get("subcategory"), dict) else None,
             "dateUpdated": lambda d: d.get("dateUpdated"),
+            "underutilized": _underutilized_facet,
         }),
     }
+    _note_underutilized_unknown(out, raw, "sync_platform_cache(scope='datasets', region=..., universe=..., delay=...)")
     if total > offset + len(ds):
         out["next_offset"] = offset + len(ds)
         out["note"] = (f"Showing {len(ds)} of {total} datasets (sorted by {sort}). "
@@ -8229,7 +8600,7 @@ async def create_simulation(
             await brain_client.create_simulation(sim_data, reuse_existing=reuse_existing))
         if normalized_mode == "QUICK":
             result = _annotate_quick_mode(result)
-        return result
+        return _with_sim_quota(result)
     except Exception as e:
         extra_info = ""
         error_msg = str(e)
@@ -8268,6 +8639,7 @@ async def get_datasets(
     sort: str = "valueScore",
     limit: int = 40,
     offset: int = 0,
+    underutilized: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Get available datasets for research.
@@ -8290,6 +8662,10 @@ async def get_datasets(
               | -dateUpdated (newest first) | dateUpdated | id
         limit: Rows to return (default 40)
         offset: Row offset for paging; the response carries next_offset
+        underutilized: True = only datasets the platform flags `underutilized`
+            (simulations using only underutilized fields do not consume the daily
+            simulation quota); False = only the others; None (default) = all.
+            Every row carries the flag and the facets count it.
 
     Returns:
         {count, returned, results, facets, next_offset?}
@@ -8297,6 +8673,7 @@ async def get_datasets(
     try:
         data = await brain_client.get_datasets(category, region, delay, universe, theme, search)
         data = _filter_by_date(data, 'dateUpdated', since)
+        data = _filter_underutilized(data, underutilized)
         return _slim_datasets(data, limit=limit, offset=offset, sort=sort)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -8314,6 +8691,7 @@ async def get_datafields(
     sort: str = "userCount",
     limit: int = 50,
     offset: int = 0,
+    underutilized: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Get available data fields for alpha construction.
@@ -8360,6 +8738,9 @@ async def get_datafields(
               | dateCreated | id
         limit: Rows to return (default 50)
         offset: Row offset for paging; the response carries next_offset
+        underutilized: True = only fields the platform flags `underutilized`
+            (a simulation whose fields are all underutilized does not consume the
+            daily simulation quota); False = only the others; None = all.
 
     Returns:
         {count, returned, results, facets, next_offset?}
@@ -8370,6 +8751,7 @@ async def get_datafields(
         data = await brain_client.get_datafields(
             instrument_type, region, delay, universe, theme, dataset_id, data_type, search, filter_sharpe)
         data = _filter_by_date(data, 'dateCreated', since)
+        data = _filter_underutilized(data, underutilized)
         return _slim_datafields(data, limit=limit, offset=offset, sort=sort)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -8632,7 +9014,54 @@ async def get_leaderboard(user_id: Optional[str] = None) -> Dict[str, Any]:
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
 
+@mcp.tool()
+async def get_genius_ranking(season: Optional[str] = None, overrides: Optional[Dict[str, float]] = None,
+                             user_id: Optional[str] = None, base_alpha_count: int = 40, top_n: int = 0,
+                             force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Six-dimension (genius) standing of the account: the six values, the rank of each inside the
+    grandmaster / master / expert tiers, the summed total, the tier position against the estimated level
+    quota, the median of each dimension among users inside the quota, and - per dimension alone - the
+    value that would bring the account inside the quota.
+
+    Tiers: signals / pyramids / max of the four combined performances at the level's threshold
+    (GM 220 / 60 / 2). Higher is better for operatorCount, fieldCount, communityActivity,
+    maxSimulationStreak; lower for operatorAvg, fieldAvg. Quotas (GM min(75, 2%), master min(250, 8%),
+    expert min(675, 20%) of users with >= base_alpha_count signals) are an estimate, not an API value.
+    The board (~17k users) is cached 6 h.
+
+    Args:
+        season: quarter start "YYYY-MM-01" (default: the current quarter, US Eastern)
+        overrides: what-if values, e.g. {"operatorCount": 110, "operatorAvg": 4.2}
+        user_id: rank another user (default: this account)
+        base_alpha_count: signal floor of the quota base (default 40)
+        top_n: also list the first N users of each tier
+        force_refresh: refetch the board
+    """
+    try:
+        return await brain_client.get_genius_ranking(season, overrides, user_id, base_alpha_count, top_n, force_refresh)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+
 # --- SPC (Systematic Predictions Challenge) Tools ---
+
+@mcp.tool()
+async def get_spc_submission_options() -> Dict[str, Any]:
+    """
+    Live SPC submission schema, read from the platform (OPTIONS /competitions/spc/submissions).
+
+    Returns:
+        model_families: every valid modelFamily value (e.g. "moonshotai.kimi-k2.5",
+            "deepseek.v3.2", "qwen.qwen3-235b-a22b-2507-v1:0") with label and group
+        update_frequencies, field limits (prompt 10000, sampleOutput 100000, weight 0..1
+            with 2 decimals, investment_horizon < 60, 50 active), and the status meanings
+            (Active / Failed / Unstable Output)
+    """
+    try:
+        return await brain_client.get_spc_submission_options()
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
 
 @mcp.tool()
 async def get_spc_submissions(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
@@ -8644,8 +9073,8 @@ async def get_spc_submissions(limit: int = 50, offset: int = 0) -> Dict[str, Any
         offset: Pagination offset (default: 0)
 
     Returns:
-        Paginated list of submissions with id, name, prompt, sampleOutput, model,
-        modelVersion, weight, updateFrequency, lastModified, and status
+        Paginated list of submissions with id, name, prompt, sampleOutput, modelFamily,
+        weight, updateFrequency, lastModified, and status (Active / Failed / Unstable Output)
     """
     try:
         return await brain_client.get_spc_submissions(limit, offset)
@@ -8657,38 +9086,53 @@ async def create_spc_submission(
     name: str,
     prompt: str,
     sample_output: str,
-    model: str,
-    model_version: str,
+    model_family: str,
     weight: float,
     update_frequency: str,
     skip_validation: bool = False,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """
     Create a new SPC (Systematic Predictions Challenge) prompt submission.
 
-    The prompt is run periodically by the platform on the chosen model; its JSON
-    output (ISIN|MIC keys, confidence scores in [-1, 1]) forms a long/short
-    portfolio whose PnL is scored. Local validation of the sample output
-    (JSON shape, ISIN|MIC format, ISIN checksum, score range) runs before
-    submitting; failures are returned without submitting.
+    The prompt is run by the platform on the chosen model; its JSON output (an array
+    of stock records) forms a long/short portfolio scaled by weight. Submissions are
+    irreversible: only weight can change afterwards.
+
+    Local checks run first (unless skip_validation): field limits, modelFamily against
+    the live platform list, sample output record format, duplicate prompt/sample
+    against your live submissions (duplicates get both decommissioned), and the
+    50-active cap. Failures are returned without submitting.
 
     Args:
         name: Submission name (max 200 characters)
         prompt: English prompt text sent to the model (max 10000 characters)
-        sample_output: Sample JSON output produced by the prompt, as a string.
-            Must be a pure JSON object mapping "ISIN|MIC" to numeric scores in [-1, 1]
-        model: One of gpt, claude, gemini, deepseek, kimi, qwen, glm, llama, minimax, mistral
-        model_version: Model version string, e.g. "5" or "4.8" (max 100 characters)
-        weight: Prompt weight between 0 and 1 (two decimals). 0 means the prompt does not run
-        update_frequency: One of daily, weekly, monthly, quarterly
+        sample_output: Sample JSON output, as a string: an array of records
+            [{"company_name": "Microsoft Corporation", "ticker": "MSFT",
+              "isin": "US5949181045", "mic": "XNAS", "confidence_score": 0.62,
+              "investment_horizon": 5, "return_prediction": 0.021}, ...]
+            confidence_score in [-1, 1] carries the direction; return_prediction >= 0
+            is the expected move size; investment_horizon is an integer number of
+            trading days, 1..59; ticker has no spaces; ISINs must pass the checksum.
+            Max 100000 characters. Best taken from a real run of the prompt: the
+            platform marks prompts whose live output drifts far from the sample
+            "Unstable Output".
+        model_family: A modelFamily value from get_spc_submission_options, e.g.
+            "moonshotai.kimi-k2.5", "deepseek.v3.2", "qwen.qwen3-235b-a22b-2507-v1:0".
+            The short names "kimi", "deepseek", "qwen" map to those three.
+        weight: Prompt weight between 0 and 1 (two decimals); scales the position size.
+            0 means the prompt does not run
+        update_frequency: One of daily, weekly, monthly, quarterly (daily applies weight
+            changes at the next run; the others only after the current cycle)
         skip_validation: Submit even if local validation fails (default: False)
+        dry_run: Run the checks and return the payload without submitting (default: False)
 
     Returns:
-        The created submission (including its id), or validation errors
+        The created submission (including its id), the dry-run plan, or validation errors
     """
     try:
         return await brain_client.create_spc_submission(
-            name, prompt, sample_output, model, model_version, weight, update_frequency, skip_validation
+            name, prompt, sample_output, model_family, weight, update_frequency, skip_validation, dry_run
         )
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -8702,6 +9146,9 @@ async def set_spc_submission_weight(submission_id: str, weight: float) -> Dict[s
     is no DELETE, and prompt text, model, and frequency are immutable. To change
     a prompt's content, create a new submission with create_spc_submission and
     set the old one's weight to 0. Use get_spc_submissions to find ids.
+    Weight scales the prompt's position size (weights do not need to sum to 1).
+    Daily prompts use the new weight at the next run; weekly and longer ones only
+    after the current cycle ends.
 
     Args:
         submission_id: Id of the submission to update (e.g. "V45nl1y")
@@ -8724,8 +9171,12 @@ async def get_spc_leaderboard(
     """
     Get the SPC (Systematic Predictions Challenge) monthly leaderboard.
 
+    The monthly rank is by cumulative raw PnL; scaledDailyPnl is a same-day min-max
+    display value and cannot be summed across days. Only the current and previous
+    month are served. At month end the final board puts stipend-eligible users first.
+
     Args:
-        board: Month key like "202607" (default: current month, chosen server-side)
+        board: Month key like "202612" (default: current month, chosen server-side)
         limit: Maximum number of entries to return (default: 30)
         offset: Pagination offset (default: 0)
 
@@ -8734,6 +9185,125 @@ async def get_spc_leaderboard(
     """
     try:
         return await brain_client.get_spc_leaderboard(board, limit, offset)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+
+# --- Osmosis point allocation + SPC management (osmosis_spc_functions.py) ---
+
+def _osm():
+    from osmosis_spc_functions import OsmosisSpcClient
+    return OsmosisSpcClient(brain_client)
+
+@mcp.tool()
+async def osmosis_summary() -> Dict[str, Any]:
+    """
+    Osmosis: the scopes (region x delay) this account may allocate and the platform's per-scope totals.
+    Read straight from the platform (GET /users/self/osmosis/summary), not from the cache.
+    """
+    try:
+        return await _osm().osmosis_summary()
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_list_points(region: Optional[str] = None, delay: Optional[int] = None,
+                              with_points_only: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (query): submitted alphas with their osmosisPoints, read live from the platform
+    (the alpha cache keeps points up to 7 days, so it is not used), plus a per-scope report
+    flagging scopes that are not exactly 100,000 points on at least 10 alphas.
+
+    Args:
+        region: One region (e.g. "USA"); default all regions
+        delay: 0 or 1; default both
+        with_points_only: Only alphas holding points (default True)
+    """
+    try:
+        return await _osm().osmosis_list(region, delay, with_points_only)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_get_points(alpha_id: str) -> Dict[str, Any]:
+    """Osmosis (query): one alpha's live osmosisPoints, status, region, delay and universe."""
+    try:
+        return await _osm().osmosis_get(alpha_id)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_set_points(points: Dict[str, Optional[int]], dry_run: bool = True,
+                             check_scopes: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (add / update / remove): set points on alphas. {"ALPHA_ID": 8000} sets 8000 points
+    (adds the alpha to its scope if it had none); {"ALPHA_ID": null} or 0 clears it (the
+    platform rejects 0, so null is sent).
+
+    Decreases are written before increases; every write is read back and verified; the first
+    failed write stops the batch. With check_scopes the resulting scope totals are projected
+    and a scope that would not hold exactly 100,000 points on >= 10 alphas is flagged.
+    Points lock Sunday 23:59 US Eastern and take effect the Monday eight days later.
+
+    Args:
+        points: Map alpha_id -> points (int) or null to clear
+        dry_run: Default True = only return the plan; pass False to write
+        check_scopes: Project the scope totals after the change (default True)
+    """
+    try:
+        return await _osm().osmosis_set_points(points, dry_run, check_scopes)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_clear_points(alpha_ids: Optional[List[str]] = None, region: Optional[str] = None,
+                               delay: Optional[int] = None, all_scopes: bool = False,
+                               dry_run: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (clear): remove points from the given alphas, from a whole scope (region, optionally
+    delay), or from every scope (all_scopes=True). Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().osmosis_clear(alpha_ids, region, delay, all_scopes, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_scale_scope(region: str, delay: int = 1, dry_run: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (update): rescale one scope proportionally so it holds exactly 100,000 points
+    (the platform's "Osmosis Scale"). Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().osmosis_scale_scope(region, delay, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def get_spc_submission(submission_id: str) -> Dict[str, Any]:
+    """SPC (query): one submission by id (searched through every page of the user's submissions)."""
+    try:
+        return await _osm().spc_get(submission_id)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def withdraw_spc_submissions(submission_ids: List[str], dry_run: bool = True) -> Dict[str, Any]:
+    """
+    SPC (delete): withdraw submissions by setting their weight to 0. The platform has no DELETE;
+    a weight-0 prompt stops running and can be re-weighted later with set_spc_submission_weight.
+    Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().spc_withdraw(submission_ids, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def clear_spc_submissions(dry_run: bool = True) -> Dict[str, Any]:
+    """SPC (clear): withdraw (weight 0) every submission whose weight is above 0. Default dry_run=True."""
+    try:
+        return await _osm().spc_clear(dry_run)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
@@ -9083,8 +9653,9 @@ async def set_alpha_properties(alpha_id: str, name: Optional[str] = None,
       each be at least 100 English characters.
       Args:
         color: may be one of `RED` `GREEN` `YELLOW` `BLUE` `PURPLE`；
-        name: 使用生产相关性和自相关性命名，不能带空格；建议基于 correlation
+        name: 必须以实测的生产相关性和自相关性开头，不能带空格，否则拒绝；基于 correlation
         的最大值命名，例如 `0.6534_0.2306` 表示 prod correlation = 0.6534, self correlation = 0.2306；
+        生产相关性未测出时不要传 name，禁止 pcNA 之类的占位；
         tags 如果alpha质量非常好可以设置 `PowerPoolSelected`，质量不好或不好判断就不要设置tag；
         服务端会对新加的 `PowerPoolSelected` 做硬门槛（REGULAR、prodCorrelation>0、
         margin ≥ 区域盈亏线+2bp（USA/EUR 12.8、MEA 23.6、其他 18.2bp）、近3年费后 solo Sharpe ≥ 0.6），
@@ -9104,6 +9675,9 @@ async def set_alpha_properties(alpha_id: str, name: Optional[str] = None,
         Must be at least 100 English characters. Write in English.
     """
     try:
+        name_error = cpool.alpha_name_error(name)
+        if name_error:
+            return {"error": name_error}
         if descriptions and descriptions == "None":
             return {
                 "error": (
@@ -9185,7 +9759,7 @@ async def pool_check(
     prod_threshold: float = 0.70,
     self_threshold: float = 0.70,
     mutual_threshold: float = 0.40,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
 ) -> Dict[str, Any]:
     """Dry-run: may this alpha join the candidate pool? Does NOT modify the pool.
 
@@ -9197,8 +9771,8 @@ async def pool_check(
     basket rule).
 
     Pairwise correlations are computed locally from PnL and consume no BRAIN
-    correlation slot; only the alpha's own production correlation hits the
-    rate-limited endpoint (skip it with refresh_prod=false when cached).
+    correlation slot. The alpha's own production correlation is not measured unless
+    refresh_prod=true; run pool_sync refresh_prod=true before submitting.
     """
     try:
         return await cpool.evaluate_candidate(
@@ -9221,13 +9795,21 @@ async def pool_add(
     prod_threshold: float = 0.70,
     self_threshold: float = 0.70,
     mutual_threshold: float = 0.40,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
 ) -> Dict[str, Any]:
     """Admit an alpha to the candidate pool after running the pool_check gates.
 
+    Regions in POOL_ROBUSTNESS_REGIONS (default HKG) also need a PASS report from
+    scripts/robustness_audit.py for this exact expression and settings, at most 30
+    days old. Nothing bypasses that requirement, including force.
+
+    Production correlation is not measured at admission unless refresh_prod=true, so
+    run pool_sync refresh_prod=true before submitting. A known value at or above
+    prod_threshold still blocks.
+
     Rejected candidates are reported with reasons and NOT stored. ``force=true``
-    admits anyway and records ``forced_reasons`` on the entry so the compromise
-    stays visible in later planning. ``allow_diversity_fail=true`` waives only
+    admits anyway on the other gates and records ``forced_reasons`` on the entry so
+    the compromise stays visible in later planning. ``allow_diversity_fail=true`` waives only
     the mutual-correlation basket rule, never the production-safety rule.
 
     This never submits anything.
@@ -9460,6 +10042,217 @@ async def get_platform_setting_options() -> Dict[str, Any]:
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
+# --- PPA theme attribution -------------------------------------------------
+# /users/self/themes has free-text `requirements` and ET calendar dates.
+# Matching is deliberately conservative: text the parser cannot read becomes
+# a needs_review reason instead of a silent match, so a missed PPA theme is
+# visible to the caller rather than indistinguishable from "no theme".
+_PPA_REGION_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "USA": ("USA", "UNITED STATES", "U.S.", "U.S", "US"),
+    "GLB": ("GLB", "GLOBAL"),
+    "EUR": ("EUR", "EUROPE", "EUROPEAN"),
+    "ASI": ("ASI", "ASIA", "ASIAN"),
+    "CHN": ("CHN", "CHINA", "CHINESE"),
+    "JPN": ("JPN", "JAPAN", "JAPANESE"),
+    "AMR": ("AMR", "AMERICAS"),
+    "IND": ("IND", "INDIA", "INDIAN"),
+    "DEU": ("DEU", "GERMANY", "GERMAN"),
+    "GBR": ("GBR", "UK", "U.K.", "UNITED KINGDOM", "BRITAIN"),
+    "ALL": ("ALL REGIONS", "ALL REGION", "GLOBAL REGIONS"),
+}
+_PPA_ALIAS_TO_REGION = {
+    alias: region for region, aliases in _PPA_REGION_ALIASES.items() for alias in aliases
+}
+_PPA_ALIAS_RE = re.compile(
+    r"(?<![A-Z0-9])(" + "|".join(
+        re.escape(a) for a in sorted(_PPA_ALIAS_TO_REGION, key=len, reverse=True)
+    ) + r")(?![A-Z0-9])"
+)
+_PPA_NEGATION_RE = re.compile(
+    r"\b(NOT|NO|EXCLUDE|EXCLUDING|EXCLUDED|EXCEPT|NON|WITHOUT|OTHER\s+THAN|OUTSIDE)\b[\s\-:]*$"
+)
+_PPA_DELAY_RE = re.compile(
+    r"(?<![A-Z0-9])DELAYS?\s*[-:= ]\s*(\d+(?:\s*[,/&-]\s*\d+)*)", re.IGNORECASE
+)
+_PPA_D_TOKEN_RE = re.compile(r"(?<![A-Z0-9])D\s*(\d+)(?![A-Z0-9])", re.IGNORECASE)
+
+
+def _ppa_strip_html(value: Any) -> str:
+    """Turn HTML requirements into one normalised line of plain text."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    text = BeautifulSoup(value, "html.parser").get_text(" ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _ppa_parse_regions(text: str) -> Tuple[List[str], List[str]]:
+    """Return (eligible regions, explicitly excluded regions) from requirement text."""
+    upper = text.upper()
+    found: List[Tuple[str, str]] = []
+    for m in _PPA_ALIAS_RE.finditer(upper):
+        region = _PPA_ALIAS_TO_REGION[m.group(1)]
+        lookback = upper[max(0, m.start() - 48):m.start()].rstrip()
+        excluded = bool(_PPA_NEGATION_RE.search(lookback))
+        found.append((region, "excluded" if excluded else "eligible"))
+    eligible = sorted({r for r, kind in found if kind == "eligible"})
+    excluded = sorted({r for r, kind in found if kind == "excluded"})
+    return [r for r in eligible if r not in excluded], excluded
+
+
+def _ppa_parse_delays(text: str) -> List[int]:
+    """Extract Delay tokens such as 'Delay-1', 'D1', 'delay 0/1'."""
+    if not text:
+        return []
+    delays: set = set()
+    for m in _PPA_DELAY_RE.finditer(text):
+        delays.update(int(n) for n in re.findall(r"\d+", m.group(1)))
+    for m in _PPA_D_TOKEN_RE.finditer(text.upper()):
+        delays.add(int(m.group(1)))
+    return sorted(d for d in delays if 0 <= d <= 5)
+
+
+def _ppa_parse_date(value: Any) -> Optional[date]:
+    """Parse a platform YYYY-MM-DD calendar date (ET), tolerating slashes/timestamps."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()[:10]
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _ppa_eastern_now() -> Tuple[datetime, str]:
+    """Current US Eastern wall time; zoneinfo handles EST/EDT automatically."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")), "zoneinfo"
+    except Exception:
+        # Fallback for a stripped Python image without tzdata: US DST is the
+        # 2nd Sunday of March 02:00 EST -> 1st Sunday of November 02:00 EDT.
+        now_utc = datetime.now(timezone.utc)
+
+        def nth_sunday(year: int, month: int, n: int) -> datetime:
+            first = datetime(year, month, 1, tzinfo=timezone.utc)
+            return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (n - 1))
+
+        dst_start = nth_sunday(now_utc.year, 3, 2) + timedelta(hours=7)
+        dst_end = nth_sunday(now_utc.year, 11, 1) + timedelta(hours=6)
+        hours = -4 if dst_start <= now_utc < dst_end else -5
+        return now_utc.astimezone(timezone(timedelta(hours=hours))), "manual_dst"
+
+
+def _ppa_evaluate(theme: Dict[str, Any], region: str, delay: int,
+                  today_et: date) -> Tuple[Dict[str, Any], List[str]]:
+    """Judge one PPA theme against region/delay and the ET calendar date."""
+    requirements = _ppa_strip_html(theme.get('requirements'))
+    name = _ppa_strip_html(theme.get('name'))
+    regions, excluded = _ppa_parse_regions(requirements)
+    delays = _ppa_parse_delays(requirements) or _ppa_parse_delays(name)
+    start = _ppa_parse_date(theme.get('startDate'))
+    end = _ppa_parse_date(theme.get('endDate'))
+
+    reasons: List[str] = []
+    if start and end:
+        if today_et < start:
+            reasons.append(f"upcoming(starts {start.isoformat()})")
+        elif today_et > end:
+            reasons.append(f"expired(ended {end.isoformat()})")
+    else:
+        reasons.append("dates_unparsed")
+
+    if region in excluded:
+        reasons.append("region_excluded")
+    elif not regions:
+        reasons.append("region_unparsed")
+    elif region not in regions:
+        reasons.append("region_mismatch")
+    if not delays:
+        reasons.append("delay_unparsed")
+    elif delay not in delays:
+        reasons.append("delay_mismatch")
+
+    summary: Dict[str, Any] = {
+        "id": theme.get('id'),
+        "name": name,
+        "multiplier": theme.get('multiplier'),
+        "startDate": theme.get('startDate'),
+        "endDate": theme.get('endDate'),
+        "requirements": requirements,
+        "parsed": {"regions": regions, "delays": delays, "excluded_regions": excluded},
+        "recommendedDatasets": theme.get('recommendedDatasets') or [],
+        "status": "active" if not reasons else "rejected",
+        "reasons": reasons,
+    }
+    return summary, reasons
+
+
+@mcp.tool()
+async def ppa_themes(region: str, delay: int, force_refresh: bool = False) -> Dict[str, Any]:
+    """Resolve the ACTIVE Power Pool (PPA) theme for a region/delay configuration.
+
+    Reads GET /users/self/themes, keeps only `powerPool=true` entries, parses
+    region and Delay out of each `requirements` field, and checks the theme's
+    startDate/endDate against the CURRENT US Eastern calendar date (EST/EDT is
+    resolved by zoneinfo, so callers never pass a date or a UTC offset).
+
+    Args:
+        region: BRAIN region code, e.g. "USA", "GLB", "ASI", "CHN" (case-insensitive).
+        delay: Simulation delay, normally 0 or 1.
+        force_refresh: Optional. Bypass the 5-minute theme cache.
+
+    Returns:
+        matched: active PPA themes for this region/delay, with cleaned rules and
+            recommended datasets. Empty means no PPA theme is currently active.
+        rejected: other PPA themes with concrete reason codes (expired,
+            region_mismatch, delay_mismatch, *_unparsed for manual review).
+        now_et / et_date: the exact Eastern timestamp used for the decision.
+    """
+    region_norm = str(region or "").strip().upper()
+    valid_regions = sorted(_PPA_REGION_ALIASES)
+    if region_norm not in valid_regions:
+        return {"error": f"Invalid region {region!r}", "valid_regions": valid_regions}
+    try:
+        delay_i = int(delay)
+    except (TypeError, ValueError):
+        return {"error": "delay must be an integer (0 or 1)", "valid_delays": [0, 1]}
+    if not 0 <= delay_i <= 5:
+        return {"error": f"Invalid delay {delay!r}", "valid_delays": [0, 1]}
+
+    now_et, tz_source = _ppa_eastern_now()
+    today_et = now_et.date()
+    try:
+        raw = await brain_client.get_self_themes(force_refresh=force_refresh)
+    except Exception as e:
+        return {"error": str(e)}
+
+    themes = raw if isinstance(raw, list) else []
+    ppa = [t for t in themes if isinstance(t, dict)
+           and str(t.get('powerPool', '')).strip().lower() in ('true', '1', 'yes')]
+    matched: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    for theme in ppa:
+        summary, reasons = _ppa_evaluate(theme, region_norm, delay_i, today_et)
+        (rejected if reasons else matched).append(summary)
+
+    needs_review = [t['id'] for t in matched + rejected
+                    if any('unparsed' in r for r in t['reasons'])]
+    return {
+        "region": region_norm,
+        "delay": delay_i,
+        "now_et": now_et.isoformat(),
+        "et_date": today_et.isoformat(),
+        "tz_source": tz_source,
+        "total_ppa_themes": len(ppa),
+        "matched_count": len(matched),
+        "matched": matched,
+        "rejected": rejected,
+        "needs_review": needs_review,
+    }
+
+
 @mcp.tool()
 async def performance_comparison(alpha_id: str, competition: Optional[str] = None,
                                  team_id: Optional[str] = None) -> Dict[str, Any]:
@@ -9566,62 +10359,24 @@ async def create_multi_simulation(
             return {"error": "Maximum 10 alpha expressions allowed per request"}
 
         sim_type = type.upper()
-        if sim_type not in ("REGULAR", "REGION_AGNOSTIC"):
-            return {"error": f'type must be "REGULAR" or "REGION_AGNOSTIC"; got "{type}"'}
         try:
             normalized_mode = _normalize_simulation_mode(simulation_mode)
         except ValueError as e:
             return {"error": str(e)}
-        if normalized_mode == "QUICK":
-            visualization = False
         # The platform validates each item of the batch separately, so a settings
         # mistake would cost a full round trip per expression. Check the
         # all-region rules once, here.
-        if sim_type == "REGION_AGNOSTIC":
-            if region.upper() != "ALL":
-                return {"error": f'type="REGION_AGNOSTIC" requires region="ALL"; got "{region}"'}
-            if universe.upper() not in _REGION_AGNOSTIC_UNIVERSES:
-                return {"error": f'region="ALL" supports universe {sorted(_REGION_AGNOSTIC_UNIVERSES)}; got "{universe}"'}
-            if delay != 1:
-                return {"error": f'type="REGION_AGNOSTIC" only runs at delay=1; got {delay}'}
-        elif region.upper() == "ALL":
-            return {"error": 'region="ALL" is only available to type="REGION_AGNOSTIC"'}
+        type_error = _validate_multisim_type_settings(sim_type, region, universe, delay)
+        if type_error:
+            return {"error": type_error}
 
         await brain_client.ensure_authenticated()
-        normalized_language = language.upper()
-        
-        # Create multisimulation data
-        multisimulation_data = []
-        for alpha_expr in alpha_expressions:
-            settings = {
-                'instrumentType': instrument_type,
-                'region': region,
-                'universe': universe,
-                'delay': delay,
-                'decay': decay,
-                'neutralization': neutralization,
-                'truncation': truncation,
-                'pasteurization': pasteurization,
-                'language': normalized_language,
-                'visualization': visualization,
-                'testPeriod': test_period,
-                'maxTrade': max_trade,
-                'simulationMode': normalized_mode
-            }
+        multisimulation_data = _build_multisim_payload(
+            alpha_expressions, instrument_type, region, universe, delay, decay,
+            neutralization, truncation, test_period, unit_handling, nan_handling,
+            language, lookback, visualization, pasteurization, max_trade,
+            normalized_mode, sim_type)
 
-            if normalized_language == "PYTHON":
-                settings['lookback'] = 256 if lookback is None else lookback
-            else:
-                settings['unitHandling'] = unit_handling
-                settings['nanHandling'] = nan_handling
-
-            simulation_item = {
-                'type': sim_type,
-                'settings': settings,
-                'regular': alpha_expr
-            }
-            multisimulation_data.append(simulation_item)
-        
         # Send multisimulation request
         response = await brain_client._request('POST', f"{brain_client.base_url}/simulations", json=multisimulation_data)
         
@@ -9640,7 +10395,7 @@ async def create_multi_simulation(
         result = _slim_multisim(await _wait_for_multisimulation_completion(location, len(alpha_expressions)))
         if normalized_mode == "QUICK" and isinstance(result, dict) and not _is_error(result):
             result = {**result, "simulation_mode": "QUICK", "quick_mode_note": _QUICK_MODE_NOTE}
-        return result
+        return _with_sim_quota(result)
         
     except Exception as e:
         return {"error": f"Error creating multisimulation: {str(e)}"}
@@ -9775,9 +10530,10 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
                             delay, decay, neutralization, truncation, test_period,
                             unit_handling, nan_handling, language, lookback,
                             visualization, pasteurization, max_trade,
-                            simulation_mode="FULL"):
+                            simulation_mode="FULL", sim_type="REGULAR"):
     normalized_language = language.upper()
     normalized_mode = _normalize_simulation_mode(simulation_mode)
+    normalized_type = (sim_type or "REGULAR").strip().upper()
     if normalized_mode == "QUICK":
         visualization = False
     payload = []
@@ -9802,7 +10558,7 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
         else:
             settings['unitHandling'] = unit_handling
             settings['nanHandling'] = nan_handling
-        payload.append({'type': 'REGULAR', 'settings': settings,
+        payload.append({'type': normalized_type, 'settings': settings,
                         'regular': alpha_expr})
     return payload
 
@@ -9810,6 +10566,7 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
 @mcp.tool()
 async def submit_multi_simulation(
     alpha_expressions: List[str],
+    type: str = "REGULAR",
     instrument_type: str = "EQUITY",
     region: str = "USA",
     universe: str = "TOP3000",
@@ -9832,7 +10589,9 @@ async def submit_multi_simulation(
     Returns {submitted, location, multisimulation_id} on success. On HTTP 429
     returns {error: "RATE_LIMITED", retry_after}. Poll the location with
     check_multi_simulation, then call fetch_multi_simulation_result.
-    Same parameters as create_multi_simulation, including simulation_mode
+    Same parameters as create_multi_simulation, including type
+    ("REGULAR" or "REGION_AGNOSTIC", the latter with region="ALL", universe
+    LARGE/MEDIUM/SMALL and delay=1 for ARC) and simulation_mode
     ("FULL" default; "QUICK" = metrics only, no checks, not submittable).
     """
     try:
@@ -9844,21 +10603,24 @@ async def submit_multi_simulation(
             normalized_mode = _normalize_simulation_mode(simulation_mode)
         except ValueError as e:
             return {"error": str(e)}
+        type_error = _validate_multisim_type_settings(type, region, universe, delay)
+        if type_error:
+            return {"error": type_error}
         await brain_client.ensure_authenticated()
         payload = _build_multisim_payload(
             alpha_expressions, instrument_type, region, universe, delay, decay,
             neutralization, truncation, test_period, unit_handling, nan_handling,
             language, lookback, visualization, pasteurization, max_trade,
-            normalized_mode)
+            normalized_mode, type.upper())
         response = await brain_client._request(
             'POST', f"{brain_client.base_url}/simulations", json=payload)
         if response.status_code == 429:
-            return {
+            return _with_sim_quota({
                 "error": "RATE_LIMITED",
                 "status_code": 429,
                 "retry_after": response.headers.get("Retry-After"),
                 "details": response.text[:500],
-            }
+            })
         if response.status_code != 201:
             return {
                 "error": f"Failed to create multisimulation. Status: {response.status_code}",
@@ -9875,6 +10637,7 @@ async def submit_multi_simulation(
             "n_expressions": len(alpha_expressions),
             "simulation_mode": normalized_mode,
             **({"quick_mode_note": _QUICK_MODE_NOTE} if normalized_mode == "QUICK" else {}),
+            **({"sim_quota": q} if (q := brain_client.sim_quota_status()) else {}),
         }
     except Exception as e:
         return {"error": f"Error submitting multisimulation: {str(e)}"}
@@ -10008,7 +10771,9 @@ async def get_daily_and_quarterly_payment(email: str = "", password: str = "") -
 
         # Get base payments
         try:
-            base_response = await brain_client._request('GET', f"{brain_client.base_url}/users/self/activities/base-payment")
+            # 2026-12-01: without the Accept version the platform answers with the REGULAR part only (one column);
+            # version 3.0 gives records [date, regularAlpha, superAlpha] and value = the sum of both parts.
+            base_response = await brain_client._request('GET', f"{brain_client.base_url}/users/self/activities/base-payment", headers={"Accept": "application/json;version=3.0"})
             base_response.raise_for_status()
             base_payments = base_response.json()
         except:
@@ -10834,6 +11599,7 @@ async def get_api_traffic_status() -> Dict[str, Any]:
     the bottleneck.
     """
     out: Dict[str, Any] = {
+        'sim_quota': brain_client.sim_quota_status(include_stale=True),
         'rate_limits': brain_client.rate_limiter.snapshot(),
         'max_concurrency': brain_client._max_concurrency,
         'auth_cached_for_seconds': round(
@@ -10878,6 +11644,26 @@ async def get_api_traffic_status() -> Dict[str, Any]:
     except Exception:
         pass
     return out
+
+
+@mcp.tool()
+async def get_simulation_quota() -> Dict[str, Any]:
+    """Remaining daily simulation quota, as the platform last reported it.
+
+    The platform sends ``x-ratelimit-remaining`` / ``x-ratelimit-limit`` on
+    every POST /simulations; this server records the latest reading (shared by
+    every process through Redis). No request is sent here. ``stale`` is true
+    when the reading is from an earlier platform day (US Eastern), i.e. the
+    quota has reset since. ``charged`` says whether the last POST consumed
+    quota: a simulation whose fields are all `underutilized` does not.
+    Simulation tools also return this as ``sim_quota``.
+    """
+    q = brain_client.sim_quota_status(include_stale=True)
+    if not q:
+        return {"sim_quota": None,
+                "note": "No simulation POST observed yet by this server; "
+                        "the next simulation records the quota."}
+    return {"sim_quota": q}
 
 
 @mcp.tool()
