@@ -353,7 +353,7 @@ All Region Competition 2026 只给 **RA Parent** 类型、**delay 1** 的 alpha 
 
 父 alpha 的 `MATCHES_COMPETITION` 检查直接返回 `ARC2026`，可据此确认这条确实计分。
 
-`create_multi_simulation` 同样接受 `type="REGION_AGNOSTIC"`，一次最多 10 个表达式。
+`create_multi_simulation` 与 `submit_multi_simulation` 同样接受 `type="REGION_AGNOSTIC"`，一次最多 10 个表达式。
 
 SUPER 专用的 `selection_handling` / `selection_limit` / `component_activation` 在这个类型下会被平台逐个报错，本服务已自动剔除。region / universe / delay 的组合在本地先校验，错了立刻报错并指出正确取值，不必等平台的 400。
 

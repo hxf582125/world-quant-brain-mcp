@@ -79,6 +79,27 @@ def _normalize_simulation_mode(mode: Optional[str]) -> str:
     return value
 
 
+def _validate_multisim_type_settings(sim_type: str, region: str, universe: str,
+                                     delay: int) -> Optional[str]:
+    """Validate the type/region/universe/delay combination shared by all
+    multisimulation entry points. Returns an error message, or None when valid.
+    """
+    normalized_type = (sim_type or "REGULAR").strip().upper()
+    if normalized_type not in ("REGULAR", "REGION_AGNOSTIC"):
+        return f'type must be "REGULAR" or "REGION_AGNOSTIC"; got "{sim_type}"'
+    if normalized_type == "REGION_AGNOSTIC":
+        if region.upper() != "ALL":
+            return f'type="REGION_AGNOSTIC" requires region="ALL"; got "{region}"'
+        if universe.upper() not in _REGION_AGNOSTIC_UNIVERSES:
+            return (f'region="ALL" supports universe '
+                    f'{sorted(_REGION_AGNOSTIC_UNIVERSES)}; got "{universe}"')
+        if delay != 1:
+            return f'type="REGION_AGNOSTIC" only runs at delay=1; got {delay}'
+    elif region.upper() == "ALL":
+        return 'region="ALL" is only available to type="REGION_AGNOSTIC"'
+    return None
+
+
 class SimulationSettings(BaseModel):
     instrumentType: str = "EQUITY"
     region: str = "USA"
@@ -10337,62 +10358,24 @@ async def create_multi_simulation(
             return {"error": "Maximum 10 alpha expressions allowed per request"}
 
         sim_type = type.upper()
-        if sim_type not in ("REGULAR", "REGION_AGNOSTIC"):
-            return {"error": f'type must be "REGULAR" or "REGION_AGNOSTIC"; got "{type}"'}
         try:
             normalized_mode = _normalize_simulation_mode(simulation_mode)
         except ValueError as e:
             return {"error": str(e)}
-        if normalized_mode == "QUICK":
-            visualization = False
         # The platform validates each item of the batch separately, so a settings
         # mistake would cost a full round trip per expression. Check the
         # all-region rules once, here.
-        if sim_type == "REGION_AGNOSTIC":
-            if region.upper() != "ALL":
-                return {"error": f'type="REGION_AGNOSTIC" requires region="ALL"; got "{region}"'}
-            if universe.upper() not in _REGION_AGNOSTIC_UNIVERSES:
-                return {"error": f'region="ALL" supports universe {sorted(_REGION_AGNOSTIC_UNIVERSES)}; got "{universe}"'}
-            if delay != 1:
-                return {"error": f'type="REGION_AGNOSTIC" only runs at delay=1; got {delay}'}
-        elif region.upper() == "ALL":
-            return {"error": 'region="ALL" is only available to type="REGION_AGNOSTIC"'}
+        type_error = _validate_multisim_type_settings(sim_type, region, universe, delay)
+        if type_error:
+            return {"error": type_error}
 
         await brain_client.ensure_authenticated()
-        normalized_language = language.upper()
-        
-        # Create multisimulation data
-        multisimulation_data = []
-        for alpha_expr in alpha_expressions:
-            settings = {
-                'instrumentType': instrument_type,
-                'region': region,
-                'universe': universe,
-                'delay': delay,
-                'decay': decay,
-                'neutralization': neutralization,
-                'truncation': truncation,
-                'pasteurization': pasteurization,
-                'language': normalized_language,
-                'visualization': visualization,
-                'testPeriod': test_period,
-                'maxTrade': max_trade,
-                'simulationMode': normalized_mode
-            }
+        multisimulation_data = _build_multisim_payload(
+            alpha_expressions, instrument_type, region, universe, delay, decay,
+            neutralization, truncation, test_period, unit_handling, nan_handling,
+            language, lookback, visualization, pasteurization, max_trade,
+            normalized_mode, sim_type)
 
-            if normalized_language == "PYTHON":
-                settings['lookback'] = 256 if lookback is None else lookback
-            else:
-                settings['unitHandling'] = unit_handling
-                settings['nanHandling'] = nan_handling
-
-            simulation_item = {
-                'type': sim_type,
-                'settings': settings,
-                'regular': alpha_expr
-            }
-            multisimulation_data.append(simulation_item)
-        
         # Send multisimulation request
         response = await brain_client._request('POST', f"{brain_client.base_url}/simulations", json=multisimulation_data)
         
@@ -10546,9 +10529,10 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
                             delay, decay, neutralization, truncation, test_period,
                             unit_handling, nan_handling, language, lookback,
                             visualization, pasteurization, max_trade,
-                            simulation_mode="FULL"):
+                            simulation_mode="FULL", sim_type="REGULAR"):
     normalized_language = language.upper()
     normalized_mode = _normalize_simulation_mode(simulation_mode)
+    normalized_type = (sim_type or "REGULAR").strip().upper()
     if normalized_mode == "QUICK":
         visualization = False
     payload = []
@@ -10573,7 +10557,7 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
         else:
             settings['unitHandling'] = unit_handling
             settings['nanHandling'] = nan_handling
-        payload.append({'type': 'REGULAR', 'settings': settings,
+        payload.append({'type': normalized_type, 'settings': settings,
                         'regular': alpha_expr})
     return payload
 
@@ -10581,6 +10565,7 @@ def _build_multisim_payload(alpha_expressions, instrument_type, region, universe
 @mcp.tool()
 async def submit_multi_simulation(
     alpha_expressions: List[str],
+    type: str = "REGULAR",
     instrument_type: str = "EQUITY",
     region: str = "USA",
     universe: str = "TOP3000",
@@ -10603,7 +10588,9 @@ async def submit_multi_simulation(
     Returns {submitted, location, multisimulation_id} on success. On HTTP 429
     returns {error: "RATE_LIMITED", retry_after}. Poll the location with
     check_multi_simulation, then call fetch_multi_simulation_result.
-    Same parameters as create_multi_simulation, including simulation_mode
+    Same parameters as create_multi_simulation, including type
+    ("REGULAR" or "REGION_AGNOSTIC", the latter with region="ALL", universe
+    LARGE/MEDIUM/SMALL and delay=1 for ARC) and simulation_mode
     ("FULL" default; "QUICK" = metrics only, no checks, not submittable).
     """
     try:
@@ -10615,12 +10602,15 @@ async def submit_multi_simulation(
             normalized_mode = _normalize_simulation_mode(simulation_mode)
         except ValueError as e:
             return {"error": str(e)}
+        type_error = _validate_multisim_type_settings(type, region, universe, delay)
+        if type_error:
+            return {"error": type_error}
         await brain_client.ensure_authenticated()
         payload = _build_multisim_payload(
             alpha_expressions, instrument_type, region, universe, delay, decay,
             neutralization, truncation, test_period, unit_handling, nan_handling,
             language, lookback, visualization, pasteurization, max_trade,
-            normalized_mode)
+            normalized_mode, type.upper())
         response = await brain_client._request(
             'POST', f"{brain_client.base_url}/simulations", json=payload)
         if response.status_code == 429:
