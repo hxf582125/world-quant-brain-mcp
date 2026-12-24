@@ -340,7 +340,7 @@ All Region Competition 2026 只给 **RA Parent** 类型、**delay 1** 的 alpha 
 | `delay` | 只有 `1` |
 | 表达式 | 走 `alpha_expression`（即 `regular`），与普通回测一致 |
 
-一次提交把同一个表达式在所有地区跑一遍：产出一个 `RA_PARENT` alpha，其 `children` 是每地区一个 `RA_CHILD`，各自带该地区的原生 universe 和自己的 IS 指标。`create_simulation` 的返回里 `ra_children` 把它们展开成每地区一行（`region` / `universe` / `alpha_id` / `stage` / `metrics`）——父 alpha 自己的数字看不出哪个地区跑通了。
+一次提交把同一个表达式在所有地区跑一遍：产出一个 `RA_PARENT` alpha，其 `children` 是每地区一个 `RA_CHILD`，各自带该地区的原生 universe 和自己的 IS 指标。`create_simulation` 与 `fetch_simulation_result` 的返回里 `ra_children` 把它们展开成每地区一行（`region` / `universe` / `alpha_id` / `stage` / `metrics` / `checks` / `ra`）——父 alpha 自己的数字看不出哪个地区跑通了。`checks` 含 `fail` / `warning` 逐项 `name` / `value` / `limit`（如 `LOW_FITNESS`、`LOW_2Y_SHARPE`、`LOW_GLB_*_SHARPE`、`LOW_SUB_UNIVERSE_SHARPE`），`metrics` 另附 `sub_universe_sharpe` 与 `two_year_sharpe`，`ra` 给出 `failed_ra_count` / `ra_failed_checks` / `ppa_failed_checks`，无需再逐 child 调 `get_alpha_details`。
 
 实测一条 `rank(-returns)`（ALL / LARGE / delay 1 / SUBINDUSTRY）：
 
@@ -355,13 +355,15 @@ All Region Competition 2026 只给 **RA Parent** 类型、**delay 1** 的 alpha 
 
 `create_multi_simulation` 与 `submit_multi_simulation` 同样接受 `type="REGION_AGNOSTIC"`，一次最多 10 个表达式。
 
+单条 ARC / RA Parent 不能走批量接口（平台会拒绝单条表达式包数组：`Multi-simulations require multiple simulations in request array`），须用 `create_simulation`；其非阻塞三阶段等价入口为 `submit_simulation` → `check_simulation` → `fetch_simulation_result`，参数与 `create_simulation` 一致，共享本地 ledger 去重，`fetch` 会展开 `ra_children` 并回填 ledger。`check` 以 `alpha` 非空（或 `status` 为 ERROR/CANCELLED）作为完成判据。
+
 SUPER 专用的 `selection_handling` / `selection_limit` / `component_activation` 在这个类型下会被平台逐个报错，本服务已自动剔除。region / universe / delay 的组合在本地先校验，错了立刻报错并指出正确取值，不必等平台的 400。
 
 `get_platform_setting_options` 现在会一并返回 `simulation_types`，所以 `ALL` 这个地区对应哪种 type 是可发现的，不用猜。
 
 ### Quick Mode / Full Mode
 
-平台在 settings 里新增了 `simulationMode`（`OPTIONS /simulations` 可见，取值 `FULL` / `QUICK`，默认 `FULL`）。`create_simulation` / `create_multi_simulation` / `submit_multi_simulation` 都接了 `simulation_mode` 参数：
+平台在 settings 里新增了 `simulationMode`（`OPTIONS /simulations` 可见，取值 `FULL` / `QUICK`，默认 `FULL`）。`create_simulation` / `submit_simulation` / `create_multi_simulation` / `submit_multi_simulation` 都接了 `simulation_mode` 参数：
 
 | | `FULL`（默认） | `QUICK` |
 | --- | --- | --- |
@@ -397,7 +399,7 @@ QUICK 的返回带 `simulation_mode: "QUICK"` 和 `quick_mode_note`，避免下�
 ### 每日回测额度与 underutilized 标记
 
 - **回测额度**：平台在每次 `POST /simulations` 的响应头里给出当天的回测额度 `x-ratelimit-remaining` / `x-ratelimit-limit`（例如 5000）。服务记下最近一次读数，存在 Redis 里，所有进程共用。
-  - 回测类工具（`create_simulation`、`create_multi_simulation`、`submit_multi_simulation`）的结果都附带 `sim_quota`。
+  - 回测类工具（`create_simulation`、`submit_simulation`、`fetch_simulation_result`、`create_multi_simulation`、`submit_multi_simulation`）的结果都附带 `sim_quota`。
   - `get_simulation_quota` 直接读最近一次读数，不发请求。`get_api_traffic_status` 也包含这项。
   - `stale=true` 表示读数来自之前的平台日（按美东时间），额度在那之后已经重置。
   - `charged` 表示上一次 POST 是否扣了额度。

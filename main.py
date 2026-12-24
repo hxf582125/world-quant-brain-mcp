@@ -1389,6 +1389,10 @@ class BrainApiClient:
         # their progress is tracked here (keyed by alpha_id).
         self._submission_states: Dict[str, Dict[str, Any]] = {}
         self._submission_tasks: Dict[str, asyncio.Task] = {}
+        # Three-stage single-simulation tools (submit / check / fetch) stash the
+        # request fingerprint here so fetch can write the same ledger entry the
+        # blocking create_simulation writes. Keyed by absolute simulation URL.
+        self._pending_simulations: Dict[str, Dict[str, Any]] = {}
         # Catalogue building runs for hours, so it lives as a background task in
         # THIS process: that way it shares self.rate_limiter with foreground
         # requests. A separate process would run a second limiter that believes
@@ -2499,8 +2503,11 @@ class BrainApiClient:
         its own IS metrics (verified: USA/TOP3000, EUR/TOP2500, ASI/MINVOL1M,
         GLB/MINVOL1M off one expression). The parent's own numbers say nothing
         about which region actually worked, so the per-region rows are the
-        result worth reading. A child that cannot be read is reported rather
-        than dropped, so a partial answer never looks complete.
+        result worth reading. Each row carries the child's `checks` (including
+        fail/warning with value/limit) and `ra` failure counts, since a child
+        with good metrics can still fail sub-universe / 2Y ladder / fitness.
+        A child that cannot be read is reported rather than dropped, so a
+        partial answer never looks complete.
         """
         child_ids = alpha.get('children') or []
         if not child_ids:
@@ -2518,6 +2525,11 @@ class BrainApiClient:
                 continue
             settings = child.get('settings') or {}
             is_block = child.get('is') or {}
+            checks, _, extracted, ra = _slim_checks(is_block.get('checks'))
+            metrics = {k: is_block.get(k) for k in
+                       ('sharpe', 'fitness', 'turnover', 'returns', 'drawdown', 'margin')
+                       if is_block.get(k) is not None}
+            metrics.update(extracted)
             rows.append({
                 'alpha_id': child_id,
                 'type': child.get('type'),
@@ -2526,11 +2538,56 @@ class BrainApiClient:
                 'neutralization': settings.get('neutralization'),
                 'status': child.get('status'),
                 'stage': child.get('stage'),
-                'metrics': {k: is_block.get(k) for k in
-                            ('sharpe', 'fitness', 'turnover', 'returns', 'drawdown', 'margin')
-                            if is_block.get(k) is not None} or None,
+                'metrics': metrics or None,
+                'checks': checks,
+                'ra': ra,
             })
         return rows or None
+
+    @staticmethod
+    def _build_simulation_payload(
+            simulation_data: SimulationData) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Build the single-simulation POST body shared by blocking and
+        three-stage entry points. Returns ``(payload, settings_dict)`` so both
+        paths produce the exact same ledger fingerprint.
+        """
+        settings_dict = simulation_data.settings.model_dump()
+
+        # Remove fields based on simulation type. selectionHandling,
+        # selectionLimit and componentActivation belong to SUPER alone: the
+        # platform rejects each one by name for REGULAR and for
+        # REGION_AGNOSTIC, so strip them for every non-SUPER type rather
+        # than for REGULAR only.
+        if simulation_data.type.upper() != "SUPER":
+            settings_dict.pop('selectionHandling', None)
+            settings_dict.pop('selectionLimit', None)
+            settings_dict.pop('componentActivation', None)
+
+        # Filter out None values from settings
+        settings_dict = {k: v for k, v in settings_dict.items() if v is not None}
+
+        # Prepare simulation payload
+        payload = {
+            'type': simulation_data.type,
+            'settings': settings_dict
+        }
+
+        # Add type-specific fields. A REGION_AGNOSTIC simulation carries its
+        # expression in `regular` exactly like a REGULAR one; omitting it
+        # made the platform reject the request with "regular: This field is
+        # required."
+        if simulation_data.type.upper() in ("REGULAR", "REGION_AGNOSTIC"):
+            if simulation_data.regular:
+                payload['regular'] = simulation_data.regular
+        elif simulation_data.type == "SUPER":
+            if simulation_data.combo:
+                payload['combo'] = simulation_data.combo
+            if simulation_data.selection:
+                payload['selection'] = simulation_data.selection
+
+        # Filter out None values from entire payload
+        payload = {k: v for k, v in payload.items() if v is not None}
+        return payload, settings_dict
 
     async def create_simulation(self, simulation_data: SimulationData,
                                 reuse_existing: bool = True) -> Dict[str, str]:
@@ -2544,44 +2601,7 @@ class BrainApiClient:
             await self.ensure_authenticated()
         
             self.log("🚀 Creating simulation...", "INFO")
-            
-            # Prepare settings based on simulation type
-            settings_dict = simulation_data.settings.model_dump()
-            
-            # Remove fields based on simulation type. selectionHandling,
-            # selectionLimit and componentActivation belong to SUPER alone: the
-            # platform rejects each one by name for REGULAR and for
-            # REGION_AGNOSTIC, so strip them for every non-SUPER type rather
-            # than for REGULAR only.
-            if simulation_data.type.upper() != "SUPER":
-                settings_dict.pop('selectionHandling', None)
-                settings_dict.pop('selectionLimit', None)
-                settings_dict.pop('componentActivation', None)
-            
-            # Filter out None values from settings
-            settings_dict = {k: v for k, v in settings_dict.items() if v is not None}
-            
-            # Prepare simulation payload
-            payload = {
-                'type': simulation_data.type,
-                'settings': settings_dict
-            }
-            
-            # Add type-specific fields. A REGION_AGNOSTIC simulation carries its
-            # expression in `regular` exactly like a REGULAR one; omitting it
-            # made the platform reject the request with "regular: This field is
-            # required."
-            if simulation_data.type.upper() in ("REGULAR", "REGION_AGNOSTIC"):
-                if simulation_data.regular:
-                    payload['regular'] = simulation_data.regular
-            elif simulation_data.type == "SUPER":
-                if simulation_data.combo:
-                    payload['combo'] = simulation_data.combo
-                if simulation_data.selection:
-                    payload['selection'] = simulation_data.selection
-            
-            # Filter out None values from entire payload
-            payload = {k: v for k, v in payload.items() if v is not None}
+            payload, settings_dict = self._build_simulation_payload(simulation_data)
 
             # An identical request was already paid for once: the platform is
             # deterministic on the same expression, settings and data vintage, so
@@ -10738,6 +10758,244 @@ async def fetch_multi_simulation_result(location: str) -> Dict[str, Any]:
         })
     except Exception as e:
         return {"error": f"Error fetching multisimulation result: {str(e)}"}
+
+# --- Three-stage single-simulation tools (ARC / RA Parent, 1 expression) ---
+# The platform rejects a single simulation wrapped in an array
+# ("Multi-simulations require multiple simulations in request array"), so a
+# one-expression RA Parent can only use POST /simulations with a single object.
+# These three tools give that path the same non-blocking submit / check / fetch
+# cadence as the multisimulation chain, without relaxing the 2-10 batch rule.
+
+@mcp.tool()
+async def submit_simulation(
+    type: str = "REGULAR",
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+    decay: int = 4,
+    neutralization: str = "SUBINDUSTRY",
+    truncation: float = 0.08,
+    test_period: str = "P0Y0M",
+    language: str = "FASTEXPR",
+    unit_handling: str = "VERIFY",
+    nan_handling: str = "ON",
+    lookback: Optional[int] = None,
+    alpha_expression: Optional[str] = None,
+    combo: Optional[str] = None,
+    selection: Optional[str] = None,
+    pasteurization: str = "ON",
+    max_trade: str = "OFF",
+    selection_handling: str = "POSITIVE",
+    selection_limit: int = 1000,
+    component_activation: str = "IS",
+    reuse_existing: bool = True,
+    simulation_mode: str = "FULL",
+) -> Dict[str, Any]:
+    """Stage 1/3 for ONE simulation: submit and return IMMEDIATELY (seconds).
+
+    Use this for a single ARC / RA Parent expression, which the platform will
+    not accept through submit_multi_simulation (2-10 expressions only). Pass
+    type="REGION_AGNOSTIC" with region="ALL", universe LARGE/MEDIUM/SMALL and
+    delay=1 for an all-region Parent alpha. On HTTP 429 returns
+    {error: "RATE_LIMITED", retry_after}. Poll with check_simulation, then call
+    fetch_simulation_result. Same parameters and local ledger reuse as
+    create_simulation, but non-blocking.
+    """
+    try:
+        normalized_mode = _normalize_simulation_mode(simulation_mode)
+        normalized_language = language.upper()
+        settings_kwargs = {
+            "instrumentType": "EQUITY",
+            "region": region,
+            "universe": universe,
+            "delay": delay,
+            "decay": decay,
+            "neutralization": neutralization,
+            "truncation": truncation,
+            "testPeriod": test_period,
+            "language": normalized_language,
+            "visualization": False,
+            "pasteurization": pasteurization,
+            "maxTrade": max_trade,
+            "selectionHandling": selection_handling,
+            "selectionLimit": selection_limit,
+            "componentActivation": component_activation,
+            "simulationMode": normalized_mode,
+        }
+        if normalized_language == "PYTHON":
+            settings_kwargs["lookback"] = 256 if lookback is None else lookback
+            settings_kwargs["unitHandling"] = None
+            settings_kwargs["nanHandling"] = None
+        else:
+            settings_kwargs["unitHandling"] = unit_handling
+            settings_kwargs["nanHandling"] = nan_handling
+
+        sim_data = SimulationData(
+            type=type,
+            settings=SimulationSettings(**settings_kwargs),
+            regular=alpha_expression,
+            combo=combo,
+            selection=selection,
+        )
+        payload, settings_dict = brain_client._build_simulation_payload(sim_data)
+        fingerprint = brain_client._simulation_fingerprint(payload)
+        request_info = {
+            "type": sim_data.type,
+            "settings": settings_dict,
+            "has_regular": bool(sim_data.regular),
+            "has_combo": bool(sim_data.combo),
+            "has_selection": bool(sim_data.selection),
+        }
+
+        await brain_client.ensure_authenticated()
+
+        if reuse_existing:
+            prior = await brain_client._ledger_lookup(fingerprint)
+            if prior and prior.get('alpha_id'):
+                try:
+                    alpha = await brain_client.get_alpha_details(prior['alpha_id'])
+                except Exception:
+                    alpha = None
+                if alpha:
+                    ra_children = await brain_client._resolve_ra_children(alpha)
+                    result = _slim_alpha_response(alpha)
+                    if isinstance(result, dict) and ra_children:
+                        result = {**result, 'ra_children': ra_children}
+                    if isinstance(result, dict):
+                        result = {
+                            "submitted": True,
+                            "from_local_ledger": True,
+                            "previously_simulated_at": datetime.fromtimestamp(
+                                prior.get('simulated_at') or 0).isoformat(),
+                            "ledger_note": (
+                                'Identical expression+settings were simulated before; '
+                                'no platform simulation was run. Pass '
+                                'reuse_existing=false to force a fresh backtest.'),
+                            **result,
+                        }
+                    return _with_sim_quota(result)
+
+        response = await brain_client._request(
+            'POST', f"{brain_client.base_url}/simulations", json=payload)
+        if response.status_code == 429:
+            return _with_sim_quota({
+                "error": "RATE_LIMITED",
+                "status_code": 429,
+                "retry_after": response.headers.get("Retry-After"),
+                "details": response.text[:500],
+                "request": request_info,
+            })
+        if response.status_code >= 400:
+            return {
+                "error": "Failed to create simulation",
+                "status_code": response.status_code,
+                "response": brain_client._response_payload(response),
+                "request": request_info,
+            }
+        location = brain_client._to_absolute_url(response.headers.get('Location', ''))
+        if not location:
+            return {"error": "No location header in simulation response"}
+        simulation_id = location.rstrip('/').split('/')[-1]
+        brain_client._pending_simulations[location] = {
+            'fingerprint': fingerprint,
+            'payload': payload,
+        }
+        return _with_sim_quota({
+            "submitted": True,
+            "location": location,
+            "simulation_id": simulation_id,
+            "type": sim_data.type,
+            "simulation_mode": normalized_mode,
+        })
+    except Exception as e:
+        return {"error": f"Error submitting simulation: {str(e)}"}
+
+
+@mcp.tool()
+async def check_simulation(location: str) -> Dict[str, Any]:
+    """Stage 2/3 for ONE simulation: single status probe (one GET, seconds).
+
+    Returns {status, retry_after, alpha, type}. Re-call after sleeping
+    ~retry_after until status is COMPLETE or ERROR. RATE_LIMITED means back off
+    harder. Works with the `location` returned by submit_simulation or
+    create_simulation.
+    """
+    try:
+        await brain_client.ensure_authenticated()
+        response = await brain_client._request('GET', location)
+        if response.status_code == 429:
+            return {"status": "RATE_LIMITED",
+                    "retry_after": response.headers.get("Retry-After") or 30}
+        if response.status_code != 200:
+            return {"status": "HTTP_ERROR",
+                    "status_code": response.status_code,
+                    "details": response.text[:500]}
+        data = response.json()
+        retry_after = response.headers.get("Retry-After")
+        status = data.get("status")
+        if not status:
+            status = "IN_PROGRESS" if retry_after else "UNKNOWN"
+        return {
+            "status": status,
+            "retry_after": float(retry_after) if retry_after else 0.0,
+            "alpha": data.get("alpha"),
+            "type": data.get("type"),
+            "location": location,
+        }
+    except Exception as e:
+        return {"status": "CLIENT_ERROR", "error": str(e)}
+
+
+@mcp.tool()
+async def fetch_simulation_result(location: str) -> Dict[str, Any]:
+    """Stage 3/3 for ONE simulation: fetch the alpha details after completion.
+
+    Expands `ra_children` for an all-region (REGION_AGNOSTIC) Parent alpha and
+    records the result in the local simulation ledger, matching the output of
+    create_simulation. If the simulation failed, returns its status and parsed
+    error instead of a generic message.
+    """
+    try:
+        await brain_client.ensure_authenticated()
+        response = await brain_client._request('GET', location)
+        if response.status_code == 429:
+            return {"status": "RATE_LIMITED",
+                    "retry_after": response.headers.get("Retry-After") or 30}
+        if response.status_code != 200:
+            return {"error": f"simulation fetch failed: {response.status_code}",
+                    "details": response.text[:500]}
+        data = response.json()
+        alpha_id = data.get("alpha")
+        if not alpha_id:
+            status = data.get("status")
+            if not status:
+                return {
+                    "status": "IN_PROGRESS",
+                    "message": "simulation not complete yet — poll check_simulation until COMPLETE/ERROR",
+                    "location": location,
+                    "progress": data,
+                }
+            return {
+                "status": status,
+                "error": brain_client._simulation_error_message(data),
+                "location": location,
+                "progress": data,
+            }
+        alpha = await brain_client.get_alpha_details(alpha_id, force_refresh=True)
+        await brain_client.record_alpha_locally(alpha)
+        pending = brain_client._pending_simulations.pop(location, None)
+        if pending:
+            await brain_client._ledger_record(pending['fingerprint'], pending['payload'], alpha)
+        ra_children = await brain_client._resolve_ra_children(alpha)
+        result = _slim_alpha_response(alpha)
+        if isinstance(result, dict) and ra_children:
+            result = {**result, 'ra_children': ra_children}
+        settings = alpha.get('settings') or {}
+        if (settings.get('simulationMode') or '').upper() == 'QUICK':
+            result = _annotate_quick_mode(result)
+        return _with_sim_quota(result)
+    except Exception as e:
+        return {"error": f"Error fetching simulation result: {str(e)}"}
 
 # --- Payment and Financial Tools ---
 
